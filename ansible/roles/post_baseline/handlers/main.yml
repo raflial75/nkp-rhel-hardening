@@ -1,0 +1,12 @@
+---
+- name: restart containerd
+  ansible.builtin.systemd:
+    name: containerd
+    state: restarted
+  when: ansible_facts.services is not defined or 'containerd.service' in ansible_facts.services
+  failed_when: false
+
+- name: reload sshd
+  ansible.builtin.systemd:
+    name: sshd
+    state: reloaded

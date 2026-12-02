@@ -1,0 +1,154 @@
+# ════════════════════════════════════════════════════════════════════
+#  Kickstart — base image node NKP, layout partisi CIS Level 2
+#  Target : RHEL 8.10, VM UEFI di Nutanix AHV, disk tunggal sda
+#  Disk   : minimal 160 GB (LV containerd mengambil sisa ruang)
+#  Media  : WAJIB DVD ISO (rhel-8.10-x86_64-dvd.iso), BUKAN boot.iso
+#
+#  File ini dibuat oleh `make ks-iso` dari ks/ks.cfg.tmpl.
+#  Jangan diedit di work/ — edit template-nya.
+# ════════════════════════════════════════════════════════════════════
+
+text
+cdrom
+eula --agreed
+firstboot --disable
+skipx
+poweroff
+
+lang en_US.UTF-8
+keyboard us
+timezone __TIMEZONE__ --utc
+
+network --bootproto=dhcp --device=link --activate --onboot=on
+
+# Password root hanya untuk login console saat verifikasi base image.
+# Password break-glass final dipasang di Tahap 3 (make secrets).
+rootpw --iscrypted __ROOT_HASH__
+
+selinux --enforcing
+firewall --enabled --ssh
+services --enabled=sshd,chronyd,cloud-init-local,cloud-init,cloud-config,cloud-final
+
+bootloader --append="audit=1 audit_backlog_limit=8192"
+
+# /tmp dan /var/tmp SENGAJA belum noexec: KIB menjalankan Ansible dengan
+# remote_tmp=/var/tmp (rc 126 bila noexec). CIS memasang noexec di Tahap 3.
+ignoredisk --only-use=sda
+zerombr
+clearpart --all --initlabel --drives=sda
+
+part /boot/efi --fstype=efi --size=600  --fsoptions="umask=0077,shortname=winnt"
+part /boot     --fstype=xfs --size=1024 --fsoptions="nodev,nosuid,noexec"
+part pv.01     --size=1 --grow
+volgroup vg_sys pv.01
+
+logvol /                   --vgname=vg_sys --name=lv_root       --size=20480 --fstype=xfs
+logvol /home               --vgname=vg_sys --name=lv_home       --size=5120  --fstype=xfs --fsoptions="nodev,nosuid,usrquota,grpquota"
+logvol /tmp                --vgname=vg_sys --name=lv_tmp        --size=5120  --fstype=xfs --fsoptions="nodev,nosuid"
+logvol /var                --vgname=vg_sys --name=lv_var        --size=15360 --fstype=xfs --fsoptions="nodev,nosuid"
+logvol /var/tmp            --vgname=vg_sys --name=lv_vartmp     --size=5120  --fstype=xfs --fsoptions="nodev,nosuid"
+logvol /var/log            --vgname=vg_sys --name=lv_varlog     --size=15360 --fstype=xfs --fsoptions="nodev,nosuid,noexec"
+logvol /var/log/audit      --vgname=vg_sys --name=lv_varaudit   --size=10240 --fstype=xfs --fsoptions="nodev,nosuid,noexec"
+logvol /var/lib/kubelet    --vgname=vg_sys --name=lv_kubelet    --size=20480 --fstype=xfs --fsoptions="nodev"
+logvol /var/lib/containerd --vgname=vg_sys --name=lv_containerd --size=51200 --grow --fstype=xfs --fsoptions="nodev"
+
+# Tidak ada swap: kubelet menolak jalan bila swap aktif.
+
+%packages
+@^minimal-environment
+cloud-init
+cloud-utils-growpart
+chrony
+efibootmgr
+%end
+
+%addon com_redhat_kdump --disable
+%end
+
+%post --log=/root/ks-post.log
+set -x
+systemctl enable cloud-init-local cloud-init cloud-config cloud-final
+
+cat > /etc/cloud/cloud.cfg.d/99-nutanix.cfg <<'CFG'
+datasource_list: [ NoCloud, ConfigDrive, None ]
+CFG
+
+echo "nkp-base built by kickstart on $(date -Is)" > /etc/nkp-base-release
+
+# ── Alat verifikasi + seal untuk dijalankan di console ──────────────
+cat > /usr/local/sbin/nkp-base-verify <<'VERIFY'
+#!/bin/bash
+# nkp-base-verify          → cek layout base image
+# nkp-base-verify --seal   → cek, lalu generalize dan poweroff (hanya bila lulus)
+set -u
+rc=0
+pass() { echo "  OK    $*"; }
+fail() { echo "  GAGAL $*"; rc=1; }
+note() { echo "  INFO  $*"; }
+
+has_opt() { case ",$1," in *",$2,"*) return 0;; esac; return 1; }
+
+check_mount() {  # path wajib_ada dilarang
+  local p=$1 req=$2 forb=$3 opts o
+  if ! opts=$(findmnt -no OPTIONS --mountpoint "$p" 2>/dev/null); then
+    fail "$p bukan mount terpisah"; return
+  fi
+  for o in ${req//,/ }; do has_opt "$opts" "$o" || { fail "$p tanpa $o ($opts)"; return; }; done
+  for o in ${forb//,/ }; do has_opt "$opts" "$o" && { fail "$p memakai $o ($opts)"; return; }; done
+  pass "$p"
+}
+
+echo "== nkp-base-verify"
+[ -f /etc/nkp-base-release ] && pass "$(cat /etc/nkp-base-release)" || fail "/etc/nkp-base-release tidak ada — bukan hasil kickstart ini"
+[ -d /sys/firmware/efi ] && pass "boot UEFI" || fail "VM tidak boot UEFI"
+grep -q 'VERSION_ID="8' /etc/os-release && pass "$(. /etc/os-release; echo "$PRETTY_NAME")" || fail "bukan RHEL 8"
+
+check_mount /boot/efi           ""                   ""
+check_mount /boot               nodev,nosuid,noexec  ""
+check_mount /home               nodev,nosuid         ""
+check_mount /tmp                nodev,nosuid         noexec
+check_mount /var                nodev,nosuid         ""
+check_mount /var/tmp            nodev,nosuid         noexec
+check_mount /var/log            nodev,nosuid,noexec  ""
+check_mount /var/log/audit      nodev,nosuid,noexec  ""
+check_mount /var/lib/kubelet    nodev                noexec,nosuid
+check_mount /var/lib/containerd nodev                noexec,nosuid
+
+h=$(findmnt -no OPTIONS --mountpoint /home 2>/dev/null || true)
+if has_opt "$h" usrquota && has_opt "$h" grpquota; then pass "/home quota aktif"
+else note "/home quota belum aktif — normal, diaktifkan preflight Tahap 3"; fi
+
+[ -z "$(swapon --noheadings 2>/dev/null)" ] && pass "tidak ada swap" || fail "swap aktif"
+[ "$(systemctl is-enabled cloud-init 2>/dev/null)" = enabled ] && pass "cloud-init enabled" || fail "cloud-init tidak enabled"
+[ "$(getenforce)" = Enforcing ] && pass "SELinux Enforcing" || fail "SELinux bukan Enforcing"
+ip -4 route show default | grep -q . && pass "dapat default route (DHCP)" || note "tidak ada default route — cek subnet/DHCP"
+size=$(lsblk -bdno SIZE /dev/sda 2>/dev/null || echo 0)
+[ "$size" -ge $((150*1024*1024*1024)) ] && pass "disk sda $((size/1024/1024/1024)) GiB" || fail "disk sda < 150 GiB"
+
+echo
+if [ $rc -ne 0 ]; then
+  echo "HASIL: GAGAL — perbaiki kickstart/VM, jangan dijadikan image."
+  exit 1
+fi
+echo "HASIL: LULUS"
+
+if [ "${1:-}" = "--seal" ]; then
+  echo "== seal: generalize lalu poweroff"
+  cloud-init clean --logs --seed
+  rm -rf /var/lib/cloud/*
+  rm -f /etc/ssh/ssh_host_*
+  truncate -s 0 /etc/machine-id
+  rm -f /var/lib/dbus/machine-id
+  rm -f /etc/sysconfig/network-scripts/ifcfg-e* /etc/NetworkManager/system-connections/*.nmconnection
+  rm -f /root/.bash_history /root/anaconda-ks.cfg /root/original-ks.cfg
+  rm -f /usr/local/sbin/nkp-base-verify
+  sync
+  echo "VM dimatikan. Buat image dari disk scsi.0 VM ini di Prism."
+  systemctl poweroff
+fi
+VERIFY
+chmod 0700 /usr/local/sbin/nkp-base-verify
+
+# machine-id dikosongkan sejak awal; seal mengulanginya setelah verifikasi
+truncate -s 0 /etc/machine-id
+%end

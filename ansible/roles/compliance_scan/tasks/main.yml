@@ -1,0 +1,182 @@
+---
+# Scan memakai tailoring yang SAMA dengan yang menghasilkan playbook
+# hardening, sehingga tidak mungkin ada selisih antara apa yang
+# diremediasi dan apa yang diverifikasi.
+- name: Salin tailoring file ke target
+  ansible.builtin.copy:
+    src: "{{ tailoring_file_local }}"
+    dest: "{{ tailoring_file_remote }}"
+    owner: root
+    group: root
+    mode: "0600"
+  tags: [scan]
+
+- name: Buat direktori laporan
+  ansible.builtin.file:
+    path: /root/compliance
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  tags: [scan]
+
+# oscap exit code: 0 = semua pass, 1 = error, 2 = ada rule yang fail.
+# 2 itu hasil scan yang sah, bukan kegagalan eksekusi.
+- name: Jalankan scan OpenSCAP
+  ansible.builtin.command:
+    argv:
+      - oscap
+      - xccdf
+      - eval
+      - --profile
+      - "{{ tailoring_profile_id }}"
+      - --tailoring-file
+      - "{{ tailoring_file_remote }}"
+      - --results-arf
+      - /root/compliance/arf.xml
+      - --report
+      - /root/compliance/report.html
+      - "{{ ssg_datastream }}"
+  register: oscap_run
+  failed_when: oscap_run.rc not in [0, 2]
+  changed_when: false
+  tags: [scan]
+
+- name: Ringkas hasil scan
+  ansible.builtin.shell:
+    cmd: |
+      p=$(grep -c '<result>pass</result>'   /root/compliance/arf.xml || true)
+      f=$(grep -c '<result>fail</result>'   /root/compliance/arf.xml || true)
+      n=$(grep -c '<result>notapplicable</result>' /root/compliance/arf.xml || true)
+      echo "pass=${p} fail=${f} notapplicable=${n}"
+  register: scan_summary
+  changed_when: false
+  tags: [scan]
+
+- name: Daftar rule yang fail
+  ansible.builtin.shell:
+    cmd: |
+      {{ ansible_facts['python']['executable'] }} - <<'PY'
+      import re
+      s = open('/root/compliance/arf.xml', encoding='utf-8', errors='replace').read()
+      for rid, res in re.findall(r'<(?:\w+:)?rule-result[^>]*idref="([^"]+)"[^>]*>.*?<(?:\w+:)?result>(\w+)<', s, re.S):
+          if res in ('fail', 'error'):
+              print(rid.replace('xccdf_org.ssgproject.content_rule_', ''))
+      PY
+  register: scan_fails
+  changed_when: false
+  tags: [scan]
+
+- name: Tampilkan ringkasan
+  ansible.builtin.debug:
+    msg:
+      - "Hasil scan: {{ scan_summary.stdout }}"
+      - "Rule fail: {{ scan_fails.stdout_lines | default([]) }}"
+      - "Laporan HTML: /root/compliance/report.html"
+  tags: [scan]
+
+- name: Tarik laporan ke control node
+  ansible.builtin.fetch:
+    src: "/root/compliance/{{ item }}"
+    dest: "reports/{{ inventory_hostname }}/"
+    flat: true
+  loop:
+    - report.html
+    - arf.xml
+  tags: [scan]
+
+- name: Simpan daftar rule fail di control node
+  ansible.builtin.copy:
+    content: "{{ scan_fails.stdout }}\n"
+    dest: "reports/{{ inventory_hostname }}/fails.txt"
+    mode: "0644"
+  delegate_to: localhost
+  become: false
+  tags: [scan]
+
+- name: Lokasi laporan di control node
+  ansible.builtin.debug:
+    msg: >-
+      Laporan tersimpan di reports/{{ inventory_hostname }}/report.html —
+      lampirkan ini ke dokumen serah terima customer.
+  tags: [scan]
+
+# ══════════════════════════════════════════════════════════════════
+#  v2 — Laporan TERPISAH dari OpenSCAP:
+#   (a) audit tool customer (audit/rhel_hardening_audit.sh, read-only)
+#   (b) daftar SUID/SGID untuk review (requirement 4e)
+# ══════════════════════════════════════════════════════════════════
+- name: Salin audit tool customer ke target
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../audit/rhel_hardening_audit.sh"
+    dest: /root/rhel_hardening_audit.sh
+    owner: root
+    group: root
+    mode: "0700"
+  tags: [scan]
+
+# Script menulis laporan ke /tmp/rhel_hardening_audit_<ip>_<ts>.html dan
+# keluar dengan rc 1 bila ada FAIL — itu hasil audit, bukan error.
+- name: Jalankan audit tool customer
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      start=$(date +%s)
+      bash /root/rhel_hardening_audit.sh 2>/dev/null | tee /root/compliance/customer-audit.txt
+      rc=${PIPESTATUS[0]}
+      f=$(find /tmp -maxdepth 1 -name 'rhel_hardening_audit_*.html' -newermt "@$start" -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2)
+      [ -n "$f" ] || { echo "laporan HTML tidak ditemukan"; exit 3; }
+      mv -f "$f" /root/compliance/customer-audit.html
+      exit $rc
+  args:
+    executable: /bin/bash
+  register: customer_audit
+  failed_when: customer_audit.rc not in [0, 1]
+  changed_when: false
+  tags: [scan]
+
+- name: Daftar SUID/SGID di filesystem host (requirement 4e)
+  ansible.builtin.shell:
+    cmd: |
+      {
+        echo "# SUID/SGID di $(hostname) — $(date -Is)"
+        echo "# Di luar /var/lib/containerd dan /var/lib/kubelet (isi container dilaporkan terpisah)"
+        for m in $(findmnt -rn -t xfs,ext4 -o TARGET | grep -vE '^/var/lib/(containerd|kubelet)$'); do
+          find "$m" -xdev -type f -perm /6000 -exec ls -l {} \; 2>/dev/null
+        done | sort -k9 -u
+        echo
+        echo "# Jumlah di path container:"
+        find /var/lib/containerd /var/lib/kubelet -xdev -type f -perm /6000 2>/dev/null | wc -l
+        echo
+        echo "# Binary SUID/SGID host TANPA audit rule (harus kosong):"
+        for m in $(findmnt -rn -t xfs,ext4 -o TARGET | grep -vE '^/var/lib/(containerd|kubelet)$'); do
+          find "$m" -xdev -type f -perm /6000 2>/dev/null
+        done | LC_ALL=C sort -u > /tmp/.suid
+        auditctl -l | grep -oE 'path=[^ ]+' | cut -d= -f2 | LC_ALL=C sort -u > /tmp/.audited
+        LC_ALL=C comm -23 /tmp/.suid /tmp/.audited
+        rm -f /tmp/.suid /tmp/.audited
+      } > /root/compliance/suid-sgid.txt
+  changed_when: false
+  tags: [scan]
+
+- name: Tarik laporan audit customer dan SUID/SGID ke control node
+  ansible.builtin.fetch:
+    src: "/root/compliance/{{ item }}"
+    dest: "reports/{{ inventory_hostname }}/"
+    flat: true
+  loop:
+    - customer-audit.html
+    - customer-audit.txt
+    - suid-sgid.txt
+  tags: [scan]
+
+- name: Ringkasan audit tool customer
+  ansible.builtin.debug:
+    msg: "{{ customer_audit.stdout_lines | select('search', 'PASSED|FAILED|WARNINGS|ERRORS|SCORE') | list }}"
+  tags: [scan]
+
+- name: Hapus audit tool dari target
+  ansible.builtin.file:
+    path: /root/rhel_hardening_audit.sh
+    state: absent
+  tags: [scan]

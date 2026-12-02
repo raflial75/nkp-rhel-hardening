@@ -1,0 +1,38 @@
+---
+# Daftar rule dalam profil CIS di VM target → reports/profile-rules.txt
+- name: "Daftar rule profil CIS"
+  hosts: image_build
+  gather_facts: true
+  roles:
+    - build_repo
+  tasks:
+    - name: Pasang scap-security-guide
+      ansible.builtin.dnf:
+        name: scap-security-guide
+        state: present
+
+    - name: Ekstrak rule terpilih dari profil
+      ansible.builtin.shell:
+        cmd: |
+          {{ ansible_facts['python']['executable'] }} - "{{ ssg_datastream }}" "{{ ssg_base_profile }}" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          X = '{http://checklists.nist.gov/xccdf/1.2}'
+          root = ET.parse(sys.argv[1]).getroot()
+          p = [p for p in root.iter(X + 'Profile') if p.get('id') == sys.argv[2]][0]
+          for s in sorted(s.get('idref') for s in p.findall(X + 'select') if s.get('selected') == 'true'):
+              print(s.replace('xccdf_org.ssgproject.content_rule_', ''))
+          PY
+      register: rules
+      changed_when: false
+
+    - name: Simpan ke control node
+      ansible.builtin.copy:
+        content: "{{ rules.stdout }}\n"
+        dest: "reports/profile-rules-rhel{{ ansible_facts['distribution_major_version'] }}.txt"
+        mode: "0644"
+      delegate_to: localhost
+      become: false
+
+    - name: Lokasi
+      ansible.builtin.debug:
+        msg: "{{ rules.stdout_lines | length }} rule → reports/profile-rules-rhel{{ ansible_facts['distribution_major_version'] }}.txt"

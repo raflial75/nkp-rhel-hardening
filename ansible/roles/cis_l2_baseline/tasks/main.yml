@@ -1,0 +1,139 @@
+---
+# ══════════════════════════════════════════════════════════════════
+#  Membangun tailoring + playbook hardening DI VM TARGET, lalu
+#  menariknya ke control node. Tidak butuh SCAP tooling di jumphost,
+#  dan datastream-nya dijamin sama persis dengan yang ada di target.
+# ══════════════════════════════════════════════════════════════════
+- name: Pasang toolchain SCAP di target
+  ansible.builtin.dnf:
+    name: [scap-security-guide, openscap-scanner]
+    state: present
+
+- name: Pastikan datastream untuk versi OS ini ada
+  ansible.builtin.stat:
+    path: "{{ ssg_datastream }}"
+  register: ds_stat
+
+- name: Gagalkan bila datastream tidak ditemukan
+  ansible.builtin.fail:
+    msg: "Datastream {{ ssg_datastream }} tidak ada. Periksa paket scap-security-guide."
+  when: not ds_stat.stat.exists
+
+# ── Validasi rule ID ──────────────────────────────────────────────
+# ID yang salah ketik tidak menimbulkan error di oscap — rule-nya
+# diam-diam tetap aktif. Karena itu divalidasi di sini, dengan keras.
+- name: Validasi rule & variabel terhadap datastream dan profil
+  ansible.builtin.shell:
+    cmd: |
+      {{ ansible_facts['python']['executable'] }} - "{{ ssg_datastream }}" "{{ ssg_base_profile }}" <<'PY'
+      import sys, json, xml.etree.ElementTree as ET
+      X = '{http://checklists.nist.gov/xccdf/1.2}'
+      root = ET.parse(sys.argv[1]).getroot()
+      rules = {e.get('id') for e in root.iter(X + 'Rule')}
+      values = {e.get('id') for e in root.iter(X + 'Value')}
+      prof = [p for p in root.iter(X + 'Profile') if p.get('id') == sys.argv[2]]
+      selected = {s.get('idref') for s in prof[0].findall(X + 'select') if s.get('selected') == 'true'} if prof else set()
+      R = 'xccdf_org.ssgproject.content_rule_'
+      V = 'xccdf_org.ssgproject.content_value_'
+      unselect = {{ cis_unselect_rules | to_json }}
+      select_ = {{ cis_select_rules | to_json }}
+      overrides = [kv.split('=')[0] for kv in {{ cis_var_overrides | to_json }}]
+      print(json.dumps({
+        'profile_found': bool(prof),
+        'missing_rules': [r for r in unselect if R + r not in rules],
+        'outside_profile': [r for r in unselect if R + r in rules and R + r not in selected],
+        'select_valid': [r for r in select_ if R + r in rules],
+        'select_missing': [r for r in select_ if R + r not in rules],
+        'values_valid': [v for v in overrides if V + v in values],
+        'missing_values': [v for v in overrides if V + v not in values],
+        'profile_rule_count': len(selected),
+      }))
+      PY
+  register: rule_check_raw
+  changed_when: false
+
+- name: Uraikan hasil validasi
+  ansible.builtin.set_fact:
+    rule_check: "{{ rule_check_raw.stdout | from_json }}"
+
+- name: Hentikan bila profil, rule, atau variabel tidak ditemukan
+  ansible.builtin.fail:
+    msg:
+      - "Profil {{ ssg_base_profile }} ditemukan: {{ rule_check.profile_found }}"
+      - "Rule TIDAK ADA di datastream: {{ rule_check.missing_rules }}"
+      - "Perbaiki roles/cis_l2_baseline/defaults/main.yml — cek nama dengan: make list-rules"
+  when: >-
+    not rule_check.profile_found
+    or rule_check.missing_rules | length > 0
+
+- name: Ringkasan validasi
+  ansible.builtin.debug:
+    msg:
+      - "Profil CIS berisi {{ rule_check.profile_rule_count }} rule"
+      - "Di-unselect: {{ cis_unselect_rules | length }} rule"
+      - "Di luar profil (unselect = no-op di OS ini): {{ rule_check.outside_profile }}"
+      - "Ditambahkan (select) untuk requirement: {{ rule_check.select_valid }}"
+      - "Tidak ada di datastream ini (dilewati, diterapkan langsung oleh customer_req): {{ rule_check.select_missing }}"
+      - "Variabel di-override: {{ rule_check.values_valid }}"
+      - "Variabel tidak ada di datastream ini (dilewati): {{ rule_check.missing_values }}"
+
+- name: Simpan daftar rule/variabel yang valid untuk template tailoring
+  ansible.builtin.set_fact:
+    cis_select_rules_valid: "{{ rule_check.select_valid }}"
+    cis_var_overrides_valid: >-
+      {{ cis_var_overrides | select('match', '^(' ~ (rule_check.values_valid | join('|') if rule_check.values_valid else '__none__') ~ ')=') | list }}
+
+# ── Bangun tailoring + playbook ───────────────────────────────────
+- name: Tulis tailoring file
+  ansible.builtin.template:
+    src: tailoring.xml.j2
+    dest: "{{ tailoring_file_remote }}"
+    owner: root
+    group: root
+    mode: "0600"
+  vars:
+    tailoring_timestamp: "{{ ansible_facts['date_time']['iso8601'] }}"
+
+- name: Pastikan oscap mengenali tailoring
+  ansible.builtin.command: oscap info {{ tailoring_file_remote }}
+  register: tailoring_info
+  changed_when: false
+  failed_when: tailoring_profile_id not in tailoring_info.stdout
+
+- name: Generate playbook hardening dari profil ter-tailor
+  ansible.builtin.shell:
+    cmd: >-
+      oscap xccdf generate fix --fix-type ansible
+      --tailoring-file {{ tailoring_file_remote }}
+      --profile {{ tailoring_profile_id }}
+      {{ ssg_datastream }} > /root/cis-hardening.yml 2>/root/cis-hardening.err
+  changed_when: true
+
+# Playbook SSG memakai "- hosts: all". Dibatasi ke image_build supaya
+# tidak mungkin tidak sengaja diarahkan ke node produksi.
+- name: Batasi target playbook ke grup image_build
+  ansible.builtin.replace:
+    path: /root/cis-hardening.yml
+    regexp: '^- hosts: all\s*$'
+    replace: '- hosts: image_build'
+
+- name: Pastikan pembatasan hosts berhasil
+  ansible.builtin.command:
+    argv: [grep, -c, '^- hosts: image_build', /root/cis-hardening.yml]
+  changed_when: false
+
+- name: Tarik tailoring + playbook ke control node
+  ansible.builtin.fetch:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    flat: true
+  loop:
+    - { src: "{{ tailoring_file_remote }}", dest: "{{ tailoring_file_local }}" }
+    - { src: /root/cis-hardening.yml,       dest: "{{ hardening_playbook_local }}" }
+
+- name: Selesai
+  ansible.builtin.debug:
+    msg:
+      - "Tailoring : {{ tailoring_file_local }}"
+      - "Playbook  : {{ hardening_playbook_local }}"
+      - "Langkah berikutnya: make harden"

@@ -1,0 +1,39 @@
+---
+# ══════════════════════════════════════════════════════════════════
+#  Pipeline hardening image node NKP — RHEL 8/9, CIS Level 2 Server
+#
+#  URUTAN TIDAK BOLEH DIUBAH. Baseline CIS mematikan prasyarat
+#  Kubernetes; k8s_reassert harus jalan SESUDAHNYA.
+#
+#  Jalankan lewat Makefile:  make tailoring  →  make harden
+# ══════════════════════════════════════════════════════════════════
+
+- name: "Tahap 0 — Preflight"
+  hosts: image_build
+  gather_facts: true
+  tags: [preflight]
+  roles:
+    - preflight
+
+# Tahap 1 — Baseline CIS L2 (hasil `make tailoring`)
+- import_playbook: generated/cis-hardening.yml
+
+- name: "Tahap 2 — Kembalikan prasyarat Kubernetes"
+  hosts: image_build
+  gather_facts: true
+  tags: [reassert]
+  roles:
+    - build_repo
+    - k8s_reassert
+    - post_baseline
+    - customer_req      # v2: parameter dokumen requirement customer
+    - node_identity     # machine-id per VM (tanpa ini CSI attach ke VM yang salah)
+
+- name: "Tahap 3 — Scan kepatuhan + ambil laporan"
+  hosts: image_build
+  gather_facts: true
+  tags: [scan]
+  roles:
+    - compliance_scan
+
+# Tahap 4 — Generalize dipisah karena mematikan VM:  make generalize

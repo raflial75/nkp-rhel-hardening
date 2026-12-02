@@ -1,0 +1,28 @@
+#!/bin/bash
+# {{ managed_header }}
+# Dijalankan sekali setiap boot, setelah cloud-init NKP selesai (cloud-final).
+#  1d  — hostname node tercatat di /etc/hosts dengan IP node
+#  1g  — user admin node masuk grup wheel
+#  E-09 — user node login key-only: dikecualikan dari password aging
+#         (tanpa ini, akun terkunci setelah PASS_MAX_DAYS + INACTIVE)
+set -u
+log() { logger -t nkp-node-postboot "$*"; echo "$*"; }
+
+h=$(hostname)
+ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+[ -n "$ip" ] || ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+if [ -n "$h" ] && [ -n "$ip" ] && ! grep -qE "[[:space:]]${h}([[:space:]]|\$)" /etc/hosts; then
+  echo "$ip $h" >> /etc/hosts
+  log "hosts: $ip $h ditambahkan"
+fi
+
+for u in {{ node_ssh_users | join(' ') }}; do
+  id "$u" >/dev/null 2>&1 || continue
+  id -nG "$u" | grep -qw wheel || { usermod -aG wheel "$u" && log "$u masuk grup wheel"; }
+  chage -M -1 -I -1 "$u" && log "$u: password aging dinonaktifkan (key-only, E-09)"
+  home=$(getent passwd "$u" | cut -d: -f6)
+  for f in "$home"/.bash_logout "$home"/.bash_profile "$home"/.bashrc; do
+    [ -f "$f" ] && chmod 0640 "$f"
+  done
+done
+exit 0

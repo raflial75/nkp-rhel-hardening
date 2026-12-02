@@ -1,0 +1,17 @@
+# {{ managed_header }}
+[Unit]
+Description=NKP: machine-id harus sama dengan UUID VM ini
+DefaultDependencies=no
+ConditionVirtualization=kvm
+After=local-fs.target
+Before=sysinit.target cloud-init-local.service containerd.service kubelet.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nkp-machine-id-guard
+
+[Install]
+WantedBy=sysinit.target

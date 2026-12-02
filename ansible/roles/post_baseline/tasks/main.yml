@@ -1,0 +1,164 @@
+---
+# ══════════════════════════════════════════════════════════════════
+#  Perbaikan pasca-baseline: kontrol CIS yang tidak bisa diremediasi
+#  otomatis oleh SSG — butuh keputusan manusia (password break-glass,
+#  siapa yang boleh SSH) atau dirusak komponen lain (KIB).
+# ══════════════════════════════════════════════════════════════════
+- name: Validasi variabel break-glass dan akses
+  ansible.builtin.assert:
+    that:
+      - root_password_hash is defined
+      - root_password_hash is match('^\$(6|y)\$')
+      - grub_password_pbkdf2 is defined
+      - grub_password_pbkdf2 is match('^grub\.pbkdf2\.sha512\.')
+      - node_ssh_users | length > 0
+    fail_msg: >-
+      root_password_hash / grub_password_pbkdf2 belum diisi, atau node_ssh_users kosong.
+      Jalankan `make secrets` untuk membuat secrets.yml, lalu ulangi.
+    quiet: true
+
+# ── 1. Password root (KIB mengunci root) ──────────────────────────
+# CIS: ensure_root_password_configured + accounts_password_last_change_is_in_past
+- name: Baca entri shadow root
+  ansible.builtin.command: getent shadow root
+  register: root_shadow
+  changed_when: false
+  no_log: true
+
+- name: Pasang password root (break-glass console)
+  ansible.builtin.shell:
+    cmd: "echo 'root:{{ root_password_hash }}' | chpasswd -e"
+  when: root_shadow.stdout.split(':')[1] != root_password_hash
+  changed_when: true
+  no_log: true
+
+- name: Isi tanggal ganti password root
+  ansible.builtin.shell:
+    cmd: chage -d "$(date +%F)" root
+  when: >-
+    root_shadow.stdout.split(':')[2] == ''
+    or root_shadow.stdout.split(':')[1] != root_password_hash
+  changed_when: true
+
+# ── 2. Password GRUB ──────────────────────────────────────────────
+# Tanpa ini, siapa pun di console bisa menambah rd.break /
+# init=/bin/bash ke baris kernel dan dapat shell root tanpa password.
+# Boot normal TIDAK meminta password — hanya mengedit entri boot.
+- name: Deteksi mode firmware
+  ansible.builtin.stat:
+    path: /sys/firmware/efi
+  register: efi_dir
+
+- name: Tentukan lokasi grub.cfg dan user.cfg
+  ansible.builtin.set_fact:
+    grub_dir: >-
+      {{ '/boot/efi/EFI/redhat'
+         if (efi_dir.stat.exists and ansible_facts['distribution_major_version'] == '8')
+         else '/boot/grub2' }}
+
+- name: Tulis password GRUB
+  ansible.builtin.copy:
+    dest: "{{ grub_dir }}/user.cfg"
+    content: "GRUB2_PASSWORD={{ grub_password_pbkdf2 }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Pastikan grub.cfg memuat user.cfg
+  ansible.builtin.command:
+    argv: [grep, -q, user.cfg, "{{ grub_dir }}/grub.cfg"]
+  register: grub_sources_usercfg
+  changed_when: false
+  failed_when: false
+
+- name: Regenerasi grub.cfg bila belum memuat user.cfg
+  ansible.builtin.command:
+    argv: [grub2-mkconfig, -o, "{{ grub_dir }}/grub.cfg"]
+  when: grub_sources_usercfg.rc != 0
+  changed_when: true
+
+# ── 3. File world-writable ────────────────────────────────────────
+# Temuan nyata: KIB memasang /usr/local/bin/containerd dan ctr dengan
+# izin tulis untuk semua user — jalan pintas ke root di setiap node.
+- name: Cari file world-writable di filesystem lokal
+  ansible.builtin.shell:
+    cmd: |
+      for m in $(findmnt -rn -t xfs,ext4,vfat -o TARGET); do
+        find "$m" -xdev -type f -perm -0002 2>/dev/null
+      done | sort -u
+  register: ww_files
+  changed_when: false
+
+- name: Cabut izin tulis 'others'
+  ansible.builtin.file:
+    path: "{{ item }}"
+    mode: o-w
+  loop: "{{ ww_files.stdout_lines }}"
+
+# ── 4. SELinux: containerd harus confined ─────────────────────────
+# Binary disalin KIB tanpa relabel → bin_t → unconfined_service_t.
+- name: Pasang semanage
+  ansible.builtin.dnf:
+    name: policycoreutils-python-utils
+    state: present
+
+- name: Daftarkan konteks SELinux untuk binary containerd
+  ansible.builtin.shell:
+    cmd: |
+      changed=0
+      for re in '/usr/bin/containerd.*' '/usr/local/bin/containerd.*'; do
+        if ! semanage fcontext -l | grep -qF "$re"; then
+          semanage fcontext -a -t container_runtime_exec_t "$re"; changed=1
+        fi
+      done
+      echo "changed=$changed"
+  register: fcontext
+  changed_when: "'changed=1' in fcontext.stdout"
+
+- name: Terapkan label ke binary containerd
+  ansible.builtin.shell:
+    cmd: restorecon -Fv /usr/bin/containerd* /usr/local/bin/containerd* 2>/dev/null || true
+  register: relabel
+  changed_when: relabel.stdout | length > 0
+  notify: restart containerd
+
+- name: Jalankan handler restart containerd sekarang
+  ansible.builtin.meta: flush_handlers
+
+- name: Cek proses yang masih unconfined
+  ansible.builtin.shell:
+    cmd: ps -eZ | grep unconfined_service_t | grep -v grep || true
+  register: unconfined
+  changed_when: false
+
+- name: Laporkan proses unconfined
+  ansible.builtin.debug:
+    msg: "{{ unconfined.stdout_lines if unconfined.stdout_lines else 'Tidak ada proses unconfined_service_t' }}"
+
+# ── 5. Batasi user SSH ────────────────────────────────────────────
+# Selama build, user build ikut diizinkan supaya Ansible tetap bisa
+# masuk. image_generalize menulis ulang baris ini tanpa user build.
+- name: Batasi user yang boleh SSH (sementara termasuk user build)
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^\s*AllowUsers\s'
+    line: "AllowUsers {{ (node_ssh_users + [build_user]) | unique | join(' ') }}"
+    insertbefore: '^Match\s'
+    validate: /usr/sbin/sshd -t -f %s
+  notify: reload sshd
+
+# ── 6. File init user baru (CIS file_permission_user_init_files) ──
+# User node (rn-rhel-nkp) dibuat cloud-init CAPI SAAT DEPLOY dari /etc/skel.
+# Mode bawaan /etc/skel 0644 → scan node hidup FAIL. Rapatkan sumbernya.
+- name: Rapatkan permission file init di /etc/skel
+  ansible.builtin.shell:
+    cmd: |
+      changed=0
+      for f in /etc/skel/.[!.]*; do
+        [ -f "$f" ] || continue
+        if [ "$(stat -c %a "$f")" != "640" ]; then chmod 0640 "$f"; changed=1; fi
+      done
+      echo "changed=$changed"
+  register: skel_perm
+  changed_when: "'changed=1' in skel_perm.stdout"

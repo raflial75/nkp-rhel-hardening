@@ -1,0 +1,8 @@
+---
+# Tahap 3.3 — bangun tailoring + playbook hardening di VM target.
+- name: "Bangun tailoring CIS L2 untuk node NKP"
+  hosts: image_build
+  gather_facts: true
+  roles:
+    - build_repo
+    - cis_l2_baseline

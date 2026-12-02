@@ -1,0 +1,23 @@
+---
+- name: v2 restart chronyd
+  ansible.builtin.systemd:
+    name: chronyd
+    state: restarted
+
+- name: v2 reload sshd
+  ansible.builtin.systemd:
+    name: sshd
+    state: reloaded
+
+- name: v2 restart rsyslog
+  ansible.builtin.systemd:
+    name: rsyslog
+    state: restarted
+
+# CIS memasang "-e 2" (aturan audit immutable) — pemuatan ulang bisa
+# ditolak sampai reboot. Aturan tetap aktif di node karena node selalu
+# boot dari image.
+- name: v2 load audit rules
+  ansible.builtin.shell:
+    cmd: augenrules --load 2>&1 || echo "aturan immutable (-e 2) — berlaku setelah reboot"
+  changed_when: true

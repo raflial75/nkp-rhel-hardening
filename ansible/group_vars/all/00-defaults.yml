@@ -1,0 +1,102 @@
+---
+# ══════════════════════════════════════════════════════════════════
+#  SCAP Security Guide — sumber baseline
+#  Datastream dipilih otomatis sesuai versi RHEL di VM target.
+# ══════════════════════════════════════════════════════════════════
+ssg_datastream: "/usr/share/xml/scap/ssg/content/ssg-rhel{{ ansible_facts['distribution_major_version'] }}-ds.xml"
+ssg_base_profile: xccdf_org.ssgproject.content_profile_cis    # CIS Level 2 Server
+
+tailoring_namespace:   com.helios
+tailoring_profile_id:  xccdf_com.helios_profile_cis_l2_nkp
+tailoring_file_local:  generated/nkp-cis-l2-tailoring.xml
+tailoring_file_remote: /root/nkp-cis-l2-tailoring.xml
+hardening_playbook_local: generated/cis-hardening.yml
+
+# ══════════════════════════════════════════════════════════════════
+#  Repositori paket di VM target
+#  Baseline CIS memasang paket (aide, audit, nftables, dst). VM target
+#  WAJIB punya repo. Kalau tidak ada Satellite/RHSM/mirror internal,
+#  attach DVD ISO RHEL ke VM lalu set true — repo lokal dibuat dari DVD
+#  dan dibersihkan lagi saat generalize.
+# ══════════════════════════════════════════════════════════════════
+use_dvd_repo: false
+dvd_device: /dev/sr0
+dvd_mountpoint: /mnt/rhel-dvd
+
+# ══════════════════════════════════════════════════════════════════
+#  Profil node. Nilai lingkungan (role, CNI, CIDR, user SSH, DVD repo)
+#  DITIMPA oleh 10-lab.yml yang dibuat `make build-vm-check` dari
+#  config/lab.env. Ubah di config/lab.env, bukan di sini.
+# ══════════════════════════════════════════════════════════════════
+node_role:       all         # all (satu image CP+worker) | controlplane | worker
+cni_plugin:      cilium      # cilium | calico
+kube_proxy_mode: iptables    # iptables | ipvs
+enable_ipv6:     false
+
+pod_cidr:     "192.168.0.0/16"
+service_cidr: "10.96.0.0/12"
+node_cidr:    "10.12.135.0/24"
+
+# Harus exec + suid; LV terpisah dari kickstart Tahap 0
+k8s_exec_paths:
+  - /var/lib/containerd
+  - /var/lib/kubelet
+
+# User build dari cloud-init Tahap 2 — dihapus total saat generalize
+build_user: harden
+
+# Header untuk file yang ditulis lewat modul copy (ansible_managed
+# hanya tersedia di modul template).
+managed_header: "Dikelola oleh nkp-hardening (Ansible) - jangan diedit manual"
+
+# ══════════════════════════════════════════════════════════════════
+#  Akses node & break-glass
+#  Password root dan GRUB TIDAK ditulis di sini — lihat secrets.yml
+#  (dibuat dengan `make secrets`).
+# ══════════════════════════════════════════════════════════════════
+# User SSH node NKP (dibuat cloud-init CAPX saat deploy) → AllowUsers
+node_ssh_users:
+  - rn-rhel-nkp
+
+# Akun sisa build KIB yang dihapus saat generalize (KIB membuat rheluser).
+# Keluarkan dari daftar bila ternyata dibutuhkan.
+remove_extra_users:
+  - rheluser
+
+# ══════════════════════════════════════════════════════════════════
+#  v2 — Parameter requirement customer (dokumen hardening bagian 1–10)
+#  Nilai lingkungan DITIMPA 10-lab.yml dari config/lab.env.
+# ══════════════════════════════════════════════════════════════════
+# 1e — NTP internal (WAJIB diisi di config/lab.env)
+ntp_servers: []
+
+# 2 — Password policy
+password_minlen: 8
+password_max_days: 90
+password_min_days: 1
+password_remember: 10
+# 2e — tulis juga "remember=10" di baris pam_pwhistory system-auth/password-auth
+# lewat profil authselect custom (dokumen meminta konfigurasi di system-auth).
+pam_remember_in_system_auth: true
+
+# 3 — Account lockout
+faillock_deny: 5
+faillock_unlock_time: 900
+faillock_fail_interval: 1800
+
+# 5 — Firewall
+firewall_default_zone: drop        # drop | public
+firewall_log_denied: all           # all | unicast | broadcast | multicast | off
+# 7d — CIDR yang boleh SSH ke node (WAJIB diisi; bastion harus termasuk)
+ssh_allowed_cidrs: []
+
+# 7e — Session timeout
+ssh_client_alive_interval: 300
+ssh_client_alive_count_max: 0
+
+# 8d — IPv6 (disable via sysctl, BUKAN ipv6.disable=1 di GRUB)
+disable_ipv6: true
+
+# 9 — Logging
+log_file_mode: "0600"
+logrotate_weeks: 13                # retensi ±3 bulan

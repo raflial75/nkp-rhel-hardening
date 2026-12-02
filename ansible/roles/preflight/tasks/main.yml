@@ -1,0 +1,162 @@
+---
+- name: Pastikan target RHEL 8 atau 9
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] == 'RedHat'
+      - ansible_facts['distribution_major_version'] in ['8', '9']
+    fail_msg: >-
+      Terdeteksi {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}.
+      Pipeline ini hanya untuk RHEL 8 dan 9.
+
+- name: Validasi input requirement v2
+  ansible.builtin.assert:
+    that:
+      - ntp_servers | length > 0
+      - ssh_allowed_cidrs | length > 0
+      - firewall_default_zone in ['drop', 'public']
+    fail_msg: >-
+      ntp_servers / ssh_allowed_cidrs kosong atau firewall_default_zone tidak valid.
+      Isi NTP_SERVERS dan SSH_ALLOWED_CIDRS di config/lab.env lalu jalankan make build-vm-check.
+    quiet: true
+
+# Default zone akan diganti ke drop dan SSH dibatasi ke ssh_allowed_cidrs.
+# Kalau IP bastion tidak termasuk, Ansible terkunci di tengah proses.
+- name: Pastikan IP bastion termasuk CIDR SSH yang diizinkan
+  ansible.builtin.shell:
+    cmd: |
+      src=$(ip -4 route get {{ ansible_host }} 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+      [ -n "$src" ] || { echo "tidak bisa menentukan IP sumber bastion ke {{ ansible_host }}"; exit 1; }
+      python3 - "$src" {{ (ssh_allowed_cidrs + [node_cidr]) | join(' ') }} <<'PY'
+      import ipaddress, sys
+      ip = ipaddress.ip_address(sys.argv[1])
+      ok = any(ip in ipaddress.ip_network(c, strict=False) for c in sys.argv[2:])
+      print(("OK" if ok else "GAGAL") + f": IP bastion {ip} vs {sys.argv[2:]}")
+      sys.exit(0 if ok else 1)
+      PY
+  delegate_to: localhost
+  become: false
+  register: bastion_ip_gate
+  changed_when: false
+
+- name: Info target
+  ansible.builtin.debug:
+    msg: >-
+      {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }},
+      datastream {{ ssg_datastream }}
+
+- name: Pastikan tidak ada kubelet aktif (bukan node cluster)
+  ansible.builtin.command: systemctl is-active kubelet
+  register: kubelet_state
+  changed_when: false
+  failed_when: kubelet_state.stdout == 'active'
+
+# ── Gate: ini IMAGE-A dengan layout Tahap 0 ───────────────────────
+# Lebih murah gagal di sini daripada setelah baseline 30 menit.
+- name: Pastikan VM berasal dari IMAGE-A (hasil KIB) dengan layout kickstart
+  ansible.builtin.shell:
+    cmd: |
+      rc=0
+      command -v kubelet >/dev/null || { echo "kubelet tidak ada — VM bukan dari IMAGE-A (hasil KIB)"; rc=1; }
+      [ -f /etc/nkp-base-release ] || echo "PERINGATAN: /etc/nkp-base-release tidak ada — base bukan dari kickstart dev"
+      for p in /home /tmp /var /var/tmp /var/log /var/log/audit /var/lib/kubelet /var/lib/containerd; do
+        findmnt --mountpoint "$p" >/dev/null || { echo "$p bukan mount terpisah (kickstart Tahap 0 tidak terpakai)"; rc=1; }
+      done
+      [ -z "$(swapon --noheadings)" ] || { echo "swap aktif"; rc=1; }
+      [ $rc -eq 0 ] && echo "OK: IMAGE-A, layout CIS, tanpa swap"
+      exit $rc
+  register: layout_gate
+  changed_when: false
+  failed_when: layout_gate.rc != 0
+
+# ── /home: quota harus aktif SEBELUM baseline ─────────────────────
+# CIS meminta usrquota,grpquota pada /home. Di XFS, quota tidak bisa
+# diaktifkan lewat remount — remediasi SSG akan gagal di tengah jalan.
+# Karena itu ditulis ke fstab dan diaktifkan lewat reboot di sini.
+# Catatan: XFS menampilkan "noquota" bila quota mati — jangan cocokkan
+# dengan substring "quota" saja.
+- name: Baca opsi /home di fstab
+  ansible.builtin.command: findmnt --fstab -no OPTIONS /home
+  register: home_fstab
+  changed_when: false
+  failed_when: false
+
+- name: Tulis usrquota,grpquota ke fstab
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^(\S+\s+/home\s+\S+\s+)(\S+)(.*)$'
+    replace: '\1\2,usrquota,grpquota\3'
+    backup: true
+  when:
+    - home_fstab.rc == 0
+    - "'usrquota' not in home_fstab.stdout.split(',') or 'grpquota' not in home_fstab.stdout.split(',')"
+
+- name: Baca opsi /home yang sedang aktif
+  ansible.builtin.command: findmnt -no OPTIONS /home
+  register: home_live
+  changed_when: false
+  failed_when: false
+
+# VM build biasanya punya DVD terpasang untuk repo. Kalau boot order
+# CD-ROM lebih dulu, reboot di bawah akan masuk ke installer DVD.
+# OVMF menyelaraskan BootOrder dengan urutan boot dari AHV di setiap
+# boot, jadi entri pertama BootOrder mencerminkan setelan Prism.
+- name: Periksa entri boot UEFI pertama sebelum reboot
+  ansible.builtin.shell:
+    cmd: |
+      command -v efibootmgr >/dev/null || { echo "no-efibootmgr"; exit 0; }
+      first=$(efibootmgr | awk -F': ' '/^BootOrder/ {split($2,a,","); print a[1]}')
+      efibootmgr | grep -E "^Boot${first}" || echo "unknown"
+  register: first_boot
+  changed_when: false
+  when:
+    - home_live.rc == 0
+    - "'usrquota' not in home_live.stdout.split(',') or 'grpquota' not in home_live.stdout.split(',')"
+
+- name: Hentikan bila VM akan boot dari CD-ROM
+  ansible.builtin.fail:
+    msg:
+      - "Entri boot pertama: {{ first_boot.stdout | trim }}"
+      - "VM akan boot ke DVD installer setelah reboot, bukan ke disk."
+      - "Perbaiki di CVM:  acli vm.update_boot_device <nama-vm> disk_addr=scsi.0"
+      - "Atau lewati pengecekan ini dengan -e skip_boot_order_check=true"
+  when:
+    - first_boot is not skipped
+    - not (skip_boot_order_check | default(false) | bool)
+    - first_boot.stdout is search('(?i)dvd|cd-?rom')
+
+- name: Reboot agar quota XFS aktif
+  ansible.builtin.reboot:
+    reboot_timeout: 900
+  when:
+    - home_live.rc == 0
+    - "'usrquota' not in home_live.stdout.split(',') or 'grpquota' not in home_live.stdout.split(',')"
+
+- name: Verifikasi quota /home benar-benar aktif
+  ansible.builtin.command: findmnt -no OPTIONS /home
+  register: home_after
+  changed_when: false
+  failed_when: >-
+    home_after.rc == 0 and
+    ('usrquota' not in home_after.stdout.split(',') or 'grpquota' not in home_after.stdout.split(','))
+
+# ── Repositori paket ──────────────────────────────────────────────
+# Dipanggil SETELAH reboot quota: mount DVD tidak bertahan melewati reboot.
+- name: Siapkan sumber paket
+  ansible.builtin.include_role:
+    name: build_repo
+
+# ── Guard cloud-init ──────────────────────────────────────────────
+- name: Pastikan cloud-init terpasang sebelum hardening
+  ansible.builtin.dnf:
+    name: [cloud-init, cloud-utils-growpart]
+    state: present
+
+# ── Catatan kondisi awal ──────────────────────────────────────────
+- name: Catat baseline paket, sysctl, dan unit sebelum hardening
+  ansible.builtin.shell:
+    cmd: |
+      mkdir -p /root/prehardening
+      rpm -qa | sort > /root/prehardening/packages.txt
+      sysctl -a 2>/dev/null | sort > /root/prehardening/sysctl.txt
+      systemctl list-unit-files --state=enabled > /root/prehardening/units.txt
+  changed_when: false

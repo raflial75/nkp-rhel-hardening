@@ -1,0 +1,609 @@
+---
+# ══════════════════════════════════════════════════════════════════
+#  v2 — Menerapkan parameter dokumen requirement hardening customer
+#  (bagian 1–10) di atas baseline CIS L2.
+#
+#  Setiap nilai ditulis LANGSUNG ke file konfigurasi, tidak hanya
+#  lewat variabel SSG, supaya hasilnya sama di versi SSG mana pun.
+#  Nomor di judul task = nomor parameter di dokumen requirement.
+# ══════════════════════════════════════════════════════════════════
+
+# ── 1e. Sinkronisasi waktu ────────────────────────────────────────
+- name: "1e — Hapus pool/server NTP selain server internal"
+  ansible.builtin.lineinfile:
+    path: /etc/chrony.conf
+    regexp: '^(pool|server)\s+(?!({{ ntp_servers | map("regex_escape") | join("|") }})\s)'
+    state: absent
+  notify: v2 restart chronyd
+
+- name: "1e — NTP server internal di chrony.conf"
+  ansible.builtin.lineinfile:
+    path: /etc/chrony.conf
+    regexp: '^server\s+{{ item | regex_escape }}\s'
+    line: "server {{ item }} iburst"
+    insertbefore: BOF
+  loop: "{{ ntp_servers }}"
+  notify: v2 restart chronyd
+
+- name: "1e — chronyd aktif"
+  ansible.builtin.systemd:
+    name: chronyd
+    enabled: true
+    state: started
+
+# ── 2a–2d. Password policy ────────────────────────────────────────
+- name: "2c/2d — hapus baris lama (hindari nilai ganda)"
+  ansible.builtin.lineinfile:
+    path: /etc/login.defs
+    regexp: '^\s*{{ item }}\s'
+    state: absent
+  loop: [PASS_MAX_DAYS, PASS_MIN_DAYS]
+  changed_when: false
+
+- name: "2c/2d — PASS_MAX_DAYS dan PASS_MIN_DAYS di login.defs"
+  ansible.builtin.lineinfile:
+    path: /etc/login.defs
+    regexp: '^\s*{{ item.key }}\s'
+    line: "{{ item.key }}\t{{ item.value }}"
+  loop:
+    - { key: PASS_MAX_DAYS, value: "{{ password_max_days }}" }
+    - { key: PASS_MIN_DAYS, value: "{{ password_min_days }}" }
+  loop_control:
+    label: "{{ item.key }} {{ item.value }}"
+
+- name: "2c/2d — Terapkan umur password ke akun yang punya password"
+  ansible.builtin.shell:
+    cmd: |
+      changed=0
+      while IFS=: read -r u h _ min max _; do
+        case "$h" in \$*) ;; *) continue ;; esac        # hanya akun dengan hash password
+        case " {{ node_ssh_users | join(' ') }} " in *" $u "*) continue ;; esac
+        if [ "$max" != "{{ password_max_days }}" ] || [ "$min" != "{{ password_min_days }}" ]; then
+          chage -M {{ password_max_days }} -m {{ password_min_days }} "$u"; echo "chage $u"; changed=1
+        fi
+      done < /etc/shadow
+      [ $changed -eq 1 ] && echo changed || echo unchanged
+  register: chage_existing
+  changed_when: "'changed' in chage_existing.stdout"
+
+- name: "2a/2b — hapus baris lama (hindari nilai ganda)"
+  ansible.builtin.lineinfile:
+    path: /etc/security/pwquality.conf
+    regexp: '^\s*{{ item }}\s*='
+    state: absent
+  loop: [minlen, dcredit, ucredit, lcredit, ocredit, minclass]
+  changed_when: false
+
+- name: "2a/2b — Hapus nilai yang sama di pwquality.conf.d (menimpa file utama)"
+  ansible.builtin.shell:
+    cmd: |
+      changed=0
+      for f in /etc/security/pwquality.conf.d/*.conf; do
+        [ -f "$f" ] || continue
+        if grep -qE '^\s*(minlen|dcredit|ucredit|lcredit|ocredit|minclass)\s*=' "$f"; then
+          sed -i -E '/^\s*(minlen|dcredit|ucredit|lcredit|ocredit|minclass)\s*=/d' "$f"; changed=1
+        fi
+      done
+      [ $changed -eq 1 ] && echo changed || echo unchanged
+  register: pwq_d
+  changed_when: "'changed' in pwq_d.stdout"
+
+- name: "2a/2b — Panjang dan kompleksitas password di pwquality.conf"
+  ansible.builtin.lineinfile:
+    path: /etc/security/pwquality.conf
+    regexp: '^\s*{{ item.key }}\s*='
+    line: "{{ item.key }} = {{ item.value }}"
+  loop:
+    - { key: minlen,   value: "{{ password_minlen }}" }
+    - { key: dcredit,  value: "-1" }
+    - { key: ucredit,  value: "-1" }
+    - { key: lcredit,  value: "-1" }
+    - { key: ocredit,  value: "-1" }
+    - { key: minclass, value: "4" }
+  loop_control:
+    label: "{{ item.key }} = {{ item.value }}"
+
+# ── 2e. Riwayat password ──────────────────────────────────────────
+- name: "2e — hapus baris lama (hindari nilai ganda)"
+  ansible.builtin.lineinfile:
+    path: /etc/security/pwhistory.conf
+    regexp: '^\s*{{ item }}\s*='
+    state: absent
+  loop: [remember]
+  changed_when: false
+
+- name: "2e — remember di pwhistory.conf"
+  ansible.builtin.lineinfile:
+    path: /etc/security/pwhistory.conf
+    regexp: '^\s*remember\s*='
+    line: "remember = {{ password_remember }}"
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+
+# Dokumen meminta remember=10 di /etc/pam.d/system-auth. Di RHEL 8 file
+# itu dibuat authselect — edit langsung akan hilang saat profil di-apply
+# ulang. Jadi dibuat profil custom turunan profil aktif, lalu argumen
+# remember= ditambahkan di template profil itu. Bila stack PAM hasilnya
+# tidak lolos uji, profil lama dipulihkan otomatis.
+- name: "2e — remember={{ password_remember }} di baris pam_pwhistory (authselect custom)"
+  when: pam_remember_in_system_auth | bool
+  block:
+    - name: Baca profil authselect aktif
+      ansible.builtin.command: authselect current -r
+      register: authselect_cur
+      changed_when: false
+
+    - name: Siapkan profil custom dan tambahkan remember=
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          cur="{{ authselect_cur.stdout | trim }}"
+          prof=${cur%% *}
+          feats=""
+          [ "$cur" != "$prof" ] && feats=${cur#* }
+          if [ "${prof#custom/}" = "$prof" ]; then
+            authselect create-profile nkp-hardening -b "$prof" --symlink-meta --symlink-dconf >/dev/null 2>&1 || \
+              [ -d /etc/authselect/custom/nkp-hardening ]
+            authselect select custom/nkp-hardening $feats --force >/dev/null
+            prof=custom/nkp-hardening
+            echo "profile-created"
+          fi
+          changed=0
+          for f in system-auth password-auth; do
+            t=/etc/authselect/$prof/$f
+            [ -f "$t" ] || continue
+            if grep -E 'pam_pwhistory\.so' "$t" | grep -qv 'remember='; then
+              sed -i -E '/pam_pwhistory\.so/{/remember=/!s/pam_pwhistory\.so/pam_pwhistory.so remember={{ password_remember }}/}' "$t"
+              changed=1
+            fi
+          done
+          [ $changed -eq 1 ] && authselect apply-changes >/dev/null && echo changed || echo unchanged
+      register: authselect_mod
+      changed_when: "'changed' in authselect_mod.stdout or 'profile-created' in authselect_mod.stdout"
+
+    - name: Uji stack PAM (su sebagai root menjalankan auth/account/session)
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          authselect check
+          grep -q 'pam_pwhistory.so remember={{ password_remember }}' /etc/pam.d/system-auth
+          su -s /bin/sh nobody -c true
+          echo OK
+      changed_when: false
+
+  rescue:
+    - name: PAM gagal diuji — pulihkan profil authselect semula
+      ansible.builtin.shell:
+        cmd: authselect select {{ authselect_cur.stdout | trim }} --force && authselect apply-changes
+      when: authselect_cur.stdout is defined
+
+    - name: Hentikan dengan penjelasan
+      ansible.builtin.fail:
+        msg:
+          - "Penambahan remember= di system-auth gagal diuji dan sudah dikembalikan."
+          - "Nilai riwayat password tetap berlaku lewat /etc/security/pwhistory.conf."
+          - "Set pam_remember_in_system_auth: false di group_vars untuk melewati langkah ini."
+
+# ── 3a–3c. Account lockout ────────────────────────────────────────
+- name: "3a–3c — hapus baris lama (hindari nilai ganda)"
+  ansible.builtin.lineinfile:
+    path: /etc/security/faillock.conf
+    regexp: '^\s*{{ item }}\s*='
+    state: absent
+  loop: [deny, unlock_time, fail_interval]
+  changed_when: false
+
+- name: "3a–3c — deny, unlock_time, fail_interval di faillock.conf"
+  ansible.builtin.lineinfile:
+    path: /etc/security/faillock.conf
+    regexp: '^\s*{{ item.key }}\s*='
+    line: "{{ item.key }} = {{ item.value }}"
+  loop:
+    - { key: deny,          value: "{{ faillock_deny }}" }
+    - { key: unlock_time,   value: "{{ faillock_unlock_time }}" }
+    - { key: fail_interval, value: "{{ faillock_fail_interval }}" }
+  loop_control:
+    label: "{{ item.key }} = {{ item.value }}"
+
+# ── 2g. Akun sistem tanpa shell login ─────────────────────────────
+# Bawaan RHEL: sync=/bin/sync, shutdown=/sbin/shutdown, halt=/sbin/halt.
+# Akun ini terkunci ('*' di shadow) dan tidak dipakai oleh proses apa pun,
+# jadi shell-nya aman diganti. Berlaku untuk semua UID < UID_MIN kecuali root.
+- name: "2g — Shell /sbin/nologin untuk akun sistem"
+  ansible.builtin.shell:
+    cmd: |
+      set -eu
+      uid_min=$(awk '/^\s*UID_MIN/ {print $2}' /etc/login.defs); uid_min=${uid_min:-1000}
+      getent passwd | awk -F: -v m="$uid_min" \
+        '$3 != 0 && $3 < m && $7 !~ /^(\/usr)?\/sbin\/nologin$|^\/bin\/false$|^\/usr\/bin\/false$/ {print $1" "$7}' |
+      while read -r u sh; do
+        usermod -s /sbin/nologin "$u" && echo "changed $u ($sh)"
+      done
+  args:
+    executable: /bin/bash
+  register: sysacct_shell
+  changed_when: "'changed' in sysacct_shell.stdout"
+
+- name: "2g — Akun sistem yang diubah"
+  ansible.builtin.debug:
+    msg: "{{ sysacct_shell.stdout_lines | default([]) }}"
+  when: sysacct_shell.stdout_lines | default([]) | length > 0
+
+# ── 4a. Guest ─────────────────────────────────────────────────────
+- name: "4a — Kunci akun guest bila ada"
+  ansible.builtin.shell:
+    cmd: |
+      id guest >/dev/null 2>&1 || { echo absent; exit 0; }
+      usermod -L -s /sbin/nologin guest && chage -E0 guest && echo changed
+  register: guest_lock
+  changed_when: "'changed' in guest_lock.stdout"
+
+# ── 4c. Shutdown hanya untuk admin, lewat sudo ────────────────────
+- name: "4c — Shutdown/reboot lewat sudo untuk grup wheel"
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/60-shutdown
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s
+    content: |
+      # {{ managed_header }}
+      # Requirement 4c: shutdown hanya untuk admin lewat sudo. /sbin/shutdown
+      # tidak di-chmod karena merupakan symlink ke /usr/bin/systemctl.
+      Cmnd_Alias NKP_SHUTDOWN = /usr/sbin/shutdown, /usr/sbin/reboot, /usr/sbin/halt, /usr/sbin/poweroff
+      %wheel ALL=(root) NKP_SHUTDOWN
+
+- name: "4c — Matikan Ctrl-Alt-Del reboot dari console"
+  ansible.builtin.systemd:
+    name: ctrl-alt-del.target
+    masked: true
+
+# ── 4d. Logging sudo ──────────────────────────────────────────────
+# Ditulis dengan tanda kutip persis seperti dokumen requirement
+# (Defaults logfile="/var/log/sudo.log"); efeknya sama dengan baris CIS.
+- name: "4d — Seragamkan baris Defaults logfile sudo"
+  ansible.builtin.shell:
+    cmd: |
+      set -e
+      changed=0
+      for f in /etc/sudoers /etc/sudoers.d/*; do
+        [ -f "$f" ] || continue
+        if grep -qE '^\s*Defaults\s+logfile=' "$f" && ! grep -qxF 'Defaults logfile="/var/log/sudo.log"' "$f"; then
+          cp -p "$f" "$f.nkpbak"
+          sed -i -E 's#^\s*Defaults\s+logfile=.*#Defaults logfile="/var/log/sudo.log"#' "$f"
+          if visudo -cf "$f" >/dev/null; then rm -f "$f.nkpbak"; changed=1; else mv -f "$f.nkpbak" "$f"; echo "visudo menolak $f"; exit 1; fi
+        fi
+      done
+      if ! grep -qhE '^\s*Defaults\s+logfile=' /etc/sudoers /etc/sudoers.d/* 2>/dev/null; then
+        printf '%s\n' 'Defaults logfile="/var/log/sudo.log"' > /etc/sudoers.d/61-sudo-log
+        chmod 0440 /etc/sudoers.d/61-sudo-log
+        visudo -cf /etc/sudoers.d/61-sudo-log >/dev/null
+        changed=1
+      fi
+      visudo -c >/dev/null
+      [ $changed -eq 1 ] && echo changed || echo unchanged
+  register: sudo_log
+  changed_when: "'changed' in sudo_log.stdout"
+
+- name: "4d — File log sudo ada dengan mode {{ log_file_mode }}"
+  ansible.builtin.file:
+    path: /var/log/sudo.log
+    state: touch
+    owner: root
+    group: root
+    mode: "{{ log_file_mode }}"
+    modification_time: preserve
+    access_time: preserve
+
+# ── 6b–6d. Audit rules sesuai dokumen ─────────────────────────────
+# Audit tool customer Rev09 membaca rule yang TER-LOAD (auditctl -l), bukan
+# nama file: 6b = key shadow_audit + passwd_audit, 6c = privileged-actions,
+# 6d = string "modules". Watch hanya dipasang untuk grub.cfg yang ada: satu
+# path yang tidak ada membuat augenrules berhenti dan rule sesudahnya tidak
+# ter-load.
+- name: "6d — Cek lokasi grub.cfg (BIOS / UEFI)"
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /boot/grub2/grub.cfg
+    - /boot/efi/EFI/redhat/grub.cfg
+  register: grub_cfg_stat
+
+- name: "6b–6d — File audit rules sesuai dokumen requirement"
+  ansible.builtin.copy:
+    dest: "/etc/audit/rules.d/{{ item.name }}"
+    owner: root
+    group: root
+    mode: "0600"
+    content: "{{ item.content }}"
+  loop:
+    - name: object-access.rules
+      content: |
+        ## {{ managed_header }}
+        ## Requirement 6b: akses objek sensitif
+        -w /etc/shadow -p wa -k shadow_audit
+        -w /etc/passwd -p wa -k passwd_audit
+        -w /etc/group -p wa -k group_audit
+        -w /etc/gshadow -p wa -k gshadow_audit
+        -w /etc/security/opasswd -p wa -k opasswd_audit
+        -w /etc/sudoers -p wa -k sudoers_audit
+        -w /etc/sudoers.d/ -p wa -k sudoers_audit
+    - name: privilege-use.rules
+      content: |
+        ## {{ managed_header }}
+        ## Requirement 6c: penggunaan privilege
+        -w /usr/bin/sudo -p x -k privileged-actions
+        -w /usr/bin/su -p x -k privileged-actions
+        -w /usr/bin/passwd -p x -k privileged-actions
+        -w /usr/sbin/usermod -p x -k privileged-actions
+    - name: system-events.rules
+      content: |
+        ## {{ managed_header }}
+        ## Requirement 6d: modul kernel (key "modules", dicek audit tool Rev09) & boot
+        ## insmod/rmmod/modprobe = symlink ke kmod; eksekusi tercatat lewat watch kmod + syscall
+        -w /usr/sbin/insmod -p x -k modules
+        -w /usr/sbin/rmmod -p x -k modules
+        -w /usr/sbin/modprobe -p x -k modules
+        -w /usr/bin/kmod -p x -k modules
+        -a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k modules
+        -a always,exit -F arch=b32 -S init_module,finit_module,delete_module -k modules
+        {% for g in grub_cfg_stat.results if g.stat.exists %}
+        -w {{ g.item }} -p wa -k system-events
+        {% endfor %}
+  loop_control:
+    label: "{{ item.name }}"
+  notify: v2 load audit rules
+
+- name: "6b–6d — Muat audit rules sekarang (sebelum scan)"
+  ansible.builtin.meta: flush_handlers
+
+- name: "6b–6d — Verifikasi rule ter-load (auditctl -l)"
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      miss=""
+      for k in shadow_audit passwd_audit privileged-actions modules; do
+        auditctl -l | grep -q -- "$k" || miss="$miss $k"
+      done
+      echo "enabled=$(auditctl -s | awk '/^enabled/{print $2}') missing=${miss# }"
+  args:
+    executable: /bin/bash
+  register: audit_loaded
+  changed_when: false
+
+- name: "6b–6d — Perlu reboot? (rule immutable -e 2 menolak load ulang)"
+  ansible.builtin.set_fact:
+    audit_needs_reboot: >-
+      {{ (not audit_loaded.stdout.endswith('missing='))
+         and ('enabled=2' in audit_loaded.stdout) }}
+
+- name: "6b–6d — Periksa entri boot UEFI pertama sebelum reboot"
+  ansible.builtin.shell:
+    cmd: |
+      command -v efibootmgr >/dev/null || { echo "no-efibootmgr"; exit 0; }
+      first=$(efibootmgr | awk -F': ' '/^BootOrder/ {split($2,a,","); print a[1]}')
+      efibootmgr | grep -E "^Boot${first}" || echo "unknown"
+  register: audit_first_boot
+  changed_when: false
+  when: audit_needs_reboot | bool
+
+- name: "6b–6d — Hentikan bila VM akan boot dari CD-ROM"
+  ansible.builtin.fail:
+    msg:
+      - "Key audit baru belum ter-load ({{ audit_loaded.stdout }}) dan rule immutable: perlu reboot."
+      - "Entri boot pertama: {{ audit_first_boot.stdout | trim }} — VM akan boot ke DVD installer."
+      - "Perbaiki di CVM:  acli vm.update_boot_device <nama-vm> disk_addr=scsi.0, lalu ulangi make harden"
+      - "Atau lewati pengecekan ini dengan -e skip_boot_order_check=true"
+  when:
+    - audit_needs_reboot | bool
+    - not (skip_boot_order_check | default(false) | bool)
+    - audit_first_boot.stdout is search('(?i)dvd|cd-?rom')
+
+- name: "6b–6d — Reboot VM build agar rule audit baru ter-load"
+  ansible.builtin.reboot:
+    reboot_timeout: 900
+  when: audit_needs_reboot | bool
+
+- name: "6b–6d — Verifikasi ulang setelah reboot"
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      miss=""
+      for k in shadow_audit passwd_audit privileged-actions modules; do
+        auditctl -l | grep -q -- "$k" || miss="$miss $k"
+      done
+      [ -z "$miss" ] || { echo "key audit belum ter-load:$miss"; augenrules --check; exit 1; }
+      echo "audit rules 6b–6d ter-load"
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: "6e — Permission log audit 0600 root:root"
+  ansible.builtin.shell:
+    cmd: |
+      changed=0
+      for f in /var/log/audit/audit.log*; do
+        [ -f "$f" ] || continue
+        [ "$(stat -c '%a %U:%G' "$f")" = "600 root:root" ] && continue
+        chown root:root "$f"; chmod 0600 "$f"; changed=1
+      done
+      [ $changed -eq 1 ] && echo changed || echo unchanged
+  register: audit_perm
+  changed_when: "'changed' in audit_perm.stdout"
+
+# ── 7c–7e. SSH ────────────────────────────────────────────────────
+# sshd memakai kemunculan PERTAMA sebuah keyword. Semua baris aktif
+# keyword ini dihapus dulu (termasuk yang ditulis CIS), lalu satu baris
+# ditulis sebelum blok Match pertama.
+- name: "7c/7e — Hapus baris sshd lama untuk keyword yang diatur"
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^\s*{{ item }}\s'
+    state: absent
+  loop: [PasswordAuthentication, PubkeyAuthentication, PermitRootLogin, ClientAliveInterval, ClientAliveCountMax]
+  register: sshd_old
+  changed_when: false
+
+- name: "7c/7e — sshd_config sesuai dokumen"
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^\s*{{ item.key }}\s'
+    line: "{{ item.key }} {{ item.value }}"
+    insertbefore: '^Match\s'
+    validate: /usr/sbin/sshd -t -f %s
+  loop:
+    - { key: PasswordAuthentication, value: "no" }
+    - { key: PubkeyAuthentication,   value: "yes" }
+    - { key: PermitRootLogin,        value: "no" }
+    - { key: ClientAliveInterval,    value: "{{ ssh_client_alive_interval }}" }
+    - { key: ClientAliveCountMax,    value: "{{ ssh_client_alive_count_max }}" }
+  loop_control:
+    label: "{{ item.key }} {{ item.value }}"
+  notify: v2 reload sshd
+
+# RHEL 8 sshd TIDAK dikompilasi dengan tcp_wrappers: file ini tidak
+# ditegakkan oleh sshd. Pembatasan yang benar-benar berlaku ada di
+# firewalld (rich rule ssh_allowed_cidrs, role k8s_reassert). File ini
+# ditulis karena diminta dokumen requirement (7d) dan sebagai catatan.
+- name: "7d — /etc/hosts.allow (dokumentasi; penegakan di firewalld)"
+  ansible.builtin.copy:
+    dest: /etc/hosts.allow
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # {{ managed_header }}
+      # Requirement 7d. CATATAN: sshd RHEL 8 tidak memakai tcp_wrappers,
+      # jadi baris ini tidak ditegakkan oleh sshd. Pembatasan SSH per IP
+      # ditegakkan oleh firewalld (rich rule zona {{ firewall_default_zone }}).
+      sshd : {{ ssh_allowed_cidrs | join(', ') }} : ALLOW
+
+# ── 9a–9c. Logging ────────────────────────────────────────────────
+- name: "9c — rsyslog membuat file log dengan mode {{ log_file_mode }}"
+  ansible.builtin.shell:
+    cmd: |
+      changed=0
+      for f in /etc/rsyslog.conf /etc/rsyslog.d/*.conf; do
+        [ -f "$f" ] || continue
+        if grep -qE '^\$FileCreateMode' "$f" && ! grep -qE '^\$FileCreateMode {{ log_file_mode }}$' "$f"; then
+          sed -i -E 's/^\$FileCreateMode.*/$FileCreateMode {{ log_file_mode }}/' "$f"; changed=1
+        fi
+      done
+      if ! grep -qhE '^\$FileCreateMode' /etc/rsyslog.conf /etc/rsyslog.d/*.conf 2>/dev/null; then
+        sed -i '1i $FileCreateMode {{ log_file_mode }}' /etc/rsyslog.conf; changed=1
+      fi
+      [ $changed -eq 1 ] && echo changed || echo unchanged
+  register: rsyslog_mode
+  changed_when: "'changed' in rsyslog_mode.stdout"
+  notify: v2 restart rsyslog
+
+# Hanya file log rsyslog; direktori, journal, wtmp/lastlog, dan log
+# pod/container tidak disentuh.
+- name: "9c — Rapatkan file log rsyslog yang sudah ada"
+  ansible.builtin.shell:
+    cmd: |
+      changed=0
+      for f in /var/log/messages /var/log/secure /var/log/maillog /var/log/cron /var/log/spooler /var/log/boot.log /var/log/sudo.log; do
+        [ -f "$f" ] || continue
+        [ "$(stat -c '%a %U:%G' "$f")" = "{{ log_file_mode | regex_replace('^0', '') }} root:root" ] && continue
+        chown root:root "$f"; chmod {{ log_file_mode }} "$f"; changed=1
+      done
+      [ $changed -eq 1 ] && echo changed || echo unchanged
+  register: log_perm
+  changed_when: "'changed' in log_perm.stdout"
+
+- name: "9b — Retensi logrotate global"
+  ansible.builtin.lineinfile:
+    path: /etc/logrotate.conf
+    regexp: '^\s*rotate\s+\d+'
+    line: "rotate {{ logrotate_weeks }}"
+
+- name: "9b — Konfigurasi logrotate hardening"
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/hardening
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # {{ managed_header }}
+      # Requirement 9b: rotasi log hardening, retensi {{ logrotate_weeks }} minggu.
+      /var/log/sudo.log {
+          weekly
+          rotate {{ logrotate_weeks }}
+          compress
+          delaycompress
+          missingok
+          notifempty
+          create {{ log_file_mode }} root root
+      }
+
+- name: "9a — rsyslog aktif"
+  ansible.builtin.systemd:
+    name: rsyslog
+    enabled: true
+    state: started
+
+# ── 1f. AIDE terjadwal ────────────────────────────────────────────
+# Dipindah dari /etc/crontab ke /etc/cron.d agar terbaca sebagai jadwal
+# terpisah (audit tool customer memeriksa /etc/cron.*), tanpa jalan dua kali.
+- name: "1f — Jadwal pemeriksaan AIDE harian"
+  ansible.builtin.copy:
+    dest: /etc/cron.d/aide
+    owner: root
+    group: root
+    mode: "0600"
+    content: |
+      # {{ managed_header }}
+      05 4 * * * root /usr/sbin/aide --check
+  register: aide_cron
+
+- name: "1f — Hapus entri AIDE ganda di /etc/crontab"
+  ansible.builtin.lineinfile:
+    path: /etc/crontab
+    regexp: '/usr/sbin/aide\s+--check'
+    state: absent
+
+# ── 1d / 1g / E-09. Penyesuaian saat node pertama kali boot ───────
+# User node (rn-rhel-nkp) dan hostname baru ada SETELAH cloud-init NKP
+# jalan saat deploy, jadi penyesuaiannya dilakukan unit systemd sekali
+# jalan setelah cloud-final di setiap node.
+- name: "1d/1g — Script penyesuaian node saat boot"
+  ansible.builtin.template:
+    src: nkp-node-postboot.sh.j2
+    dest: /usr/local/sbin/nkp-node-postboot
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: "1d/1g — Unit systemd penyesuaian node"
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/nkp-node-postboot.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # {{ managed_header }}
+      [Unit]
+      Description=NKP node post-boot hardening (hosts, wheel, aging user node)
+      After=cloud-final.service network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/nkp-node-postboot
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=cloud-init.target
+
+- name: "1d/1g — Aktifkan unit penyesuaian node"
+  ansible.builtin.systemd:
+    name: nkp-node-postboot.service
+    enabled: true
+    daemon_reload: true
+
+- name: "1d — Jalankan sekali di VM build (hostname VM build ke /etc/hosts)"
+  ansible.builtin.command: /usr/local/sbin/nkp-node-postboot
+  changed_when: false

@@ -1,0 +1,6 @@
+---
+- name: "Tahap 4 — Generalize image lalu shutdown"
+  hosts: image_build
+  gather_facts: true
+  roles:
+    - image_generalize

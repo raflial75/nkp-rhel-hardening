@@ -1,0 +1,346 @@
+---
+# ══════════════════════════════════════════════════════════════════
+#  Mengembalikan prasyarat Kubernetes yang dimatikan baseline CIS L2.
+#  Role ini WAJIB jalan sesudah baseline, tidak sebelum.
+# ══════════════════════════════════════════════════════════════════
+
+- name: Validasi profil node
+  ansible.builtin.assert:
+    that:
+      - node_role in ['all', 'controlplane', 'worker']
+      - cni_plugin in k8s_ports_cni
+      - kube_proxy_mode in ['iptables', 'ipvs']
+    fail_msg: "node_role/cni_plugin/kube_proxy_mode tidak valid: {{ node_role }}/{{ cni_plugin }}/{{ kube_proxy_mode }}"
+    quiet: true
+
+# ── 1. Modul kernel — harus sebelum sysctl bridge-nf-* ─────────
+- name: Daftarkan modul kernel yang wajib dimuat saat boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/zz-kubernetes.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # {{ managed_header }}
+      {% for m in k8s_kernel_modules %}
+      {{ m }}
+      {% endfor %}
+      {% if kube_proxy_mode == 'ipvs' %}
+      {% for m in k8s_kernel_modules_ipvs %}
+      {{ m }}
+      {% endfor %}
+      {% endif %}
+
+- name: Muat modul sekarang juga
+  community.general.modprobe:
+    name: "{{ item }}"
+    state: present
+  loop: >-
+    {{ k8s_kernel_modules +
+       (k8s_kernel_modules_ipvs if kube_proxy_mode == 'ipvs' else []) }}
+
+- name: Pastikan baseline tidak mem-blacklist modul yang dibutuhkan
+  ansible.builtin.shell:
+    cmd: |
+      bad=""
+      for m in {{ (k8s_kernel_modules +
+                   (k8s_kernel_modules_ipvs if kube_proxy_mode == 'ipvs' else []))
+                  | join(' ') }}; do
+        if grep -rqE "^\s*(blacklist|install)\s+${m}\b" /etc/modprobe.d/ 2>/dev/null; then
+          bad="${bad} ${m}"
+        fi
+      done
+      [ -n "${bad}" ] && { echo "MODUL DI-BLACKLIST BASELINE:${bad}"; exit 1; }
+      echo "OK: tidak ada modul wajib yang di-blacklist"
+  changed_when: false
+
+# ── 2. sysctl ─────────────────────────────────────────────────────
+- name: Tulis sysctl prasyarat Kubernetes (menang atas 99-*.conf CIS)
+  ansible.builtin.template:
+    src: zz-99-kubernetes.conf.j2
+    dest: /etc/sysctl.d/zz-99-kubernetes.conf
+    owner: root
+    group: root
+    mode: "0600"      # CIS menuntut 0600 pada file di sysctl.d
+  notify: reload sysctl
+
+- name: Buktikan urutan sysctl benar (ip_forward harus 1)
+  ansible.builtin.shell:
+    cmd: |
+      sysctl --system >/dev/null 2>&1
+      v=$(sysctl -n net.ipv4.ip_forward)
+      if [ "$v" != "1" ]; then
+        echo "GAGAL: net.ipv4.ip_forward=$v — file CIS masih menang."
+        echo "Cek urutan: systemd-analyze cat-config sysctl.d | grep ip_forward"
+        exit 1
+      fi
+      echo "OK: ip_forward=1"
+  register: sysctl_proof
+  changed_when: false
+
+- name: Tampilkan bukti sysctl
+  ansible.builtin.debug:
+    msg: "{{ sysctl_proof.stdout_lines }}"
+
+# ── 3. Mount option ───────────────────────────────────────────────
+# CIS L2 menuntut /var terpisah dengan nodev,nosuid. Container layer
+# tersimpan di /var/lib/containerd — nosuid di sana membuat binary
+# setuid di dalam image (ping, passwd) gagal, dan noexec mematikan
+# runtime sepenuhnya.
+- name: Periksa mount option pada path yang harus exec
+  ansible.builtin.shell:
+    cmd: |
+      rc=0
+      for p in {{ k8s_exec_paths | join(' ') }}; do
+        [ -d "$p" ] || continue
+        opts=$(findmnt -no OPTIONS --target "$p" 2>/dev/null || echo "")
+        for bad in noexec nosuid; do
+          case ",$opts," in
+            *",$bad,"*) echo "MASALAH: $p ter-mount dengan $bad (opts: $opts)"; rc=1 ;;
+          esac
+        done
+      done
+      [ $rc -eq 0 ] && echo "OK: semua path runtime exec+suid"
+      exit $rc
+  register: mount_check
+  changed_when: false
+  failed_when: false
+
+- name: Laporkan hasil pemeriksaan mount
+  ansible.builtin.debug:
+    msg: "{{ mount_check.stdout_lines | default(['(tidak ada output)']) }}"
+
+- name: Hentikan build bila mount option akan mematikan container runtime
+  ansible.builtin.fail:
+    msg: >-
+      Mount option pada {{ k8s_exec_paths | join(', ') }} tidak kompatibel
+      dengan containerd. Buat LV terpisah untuk path tersebut dengan opsi
+      'defaults,nodev' (TANPA nosuid/noexec), lalu jalankan ulang.
+      Ini bukan sesuatu yang bisa diperbaiki playbook — butuh perubahan
+      partisi di template VM sumber.
+  when: mount_check.rc != 0
+
+# ── 4. firewalld ──────────────────────────────────────────────────
+- name: Pastikan firewalld aktif (CIS L2 mewajibkan host firewall)
+  ansible.builtin.systemd:
+    name: firewalld
+    enabled: true
+    state: started
+
+- name: Buka port Kubernetes sesuai peran node (di zona default target)
+  ansible.posix.firewalld:
+    port: "{{ item.port }}/{{ item.proto }}"
+    zone: "{{ firewall_default_zone }}"
+    permanent: true
+    immediate: true
+    state: enabled
+  # node_role all = satu image untuk control plane dan worker: port keduanya dibuka
+  loop: >-
+    {{ k8s_ports_common
+       + (k8s_ports_controlplane if node_role in ['all', 'controlplane'] else [])
+       + (k8s_ports_worker if node_role in ['all', 'worker'] else [])
+       + k8s_ports_cni[cni_plugin] }}
+  loop_control:
+    label: "{{ firewall_default_zone }}: {{ item.port }}/{{ item.proto }} — {{ item.desc }}"
+
+- name: Percayai trafik intra-cluster (pod, service, node CIDR)
+  ansible.posix.firewalld:
+    source: "{{ item }}"
+    zone: trusted
+    permanent: true
+    immediate: true
+    state: enabled
+  loop:
+    - "{{ pod_cidr }}"
+    - "{{ service_cidr }}"
+    - "{{ node_cidr }}"
+
+# ── Requirement 7d: SSH hanya dari CIDR yang diizinkan ────────────
+# Rich rule dipasang SEBELUM default zone diganti ke drop, supaya
+# koneksi Ansible (bastion harus termasuk ssh_allowed_cidrs — dicek
+# preflight) tidak terputus.
+- name: Izinkan SSH hanya dari CIDR management
+  ansible.posix.firewalld:
+    rich_rule: 'rule family="ipv4" source address="{{ item }}" service name="ssh" accept'
+    zone: "{{ firewall_default_zone }}"
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ ssh_allowed_cidrs }}"
+
+- name: Cabut SSH terbuka-untuk-semua dari zona default target
+  ansible.posix.firewalld:
+    service: ssh
+    zone: "{{ firewall_default_zone }}"
+    permanent: true
+    immediate: true
+    state: disabled
+
+# ── Requirement 5b: inbound default block ─────────────────────────
+- name: Set default zone firewalld
+  ansible.builtin.shell:
+    cmd: |
+      cur=$(firewall-cmd --get-default-zone)
+      if [ "$cur" != "{{ firewall_default_zone }}" ]; then
+        firewall-cmd --set-default-zone={{ firewall_default_zone }} && echo "changed: $cur -> {{ firewall_default_zone }}"
+      else
+        echo "unchanged: $cur"
+      fi
+  register: fw_zone
+  changed_when: "'changed' in fw_zone.stdout"
+
+# ── Requirement 5d: log paket yang di-drop ────────────────────────
+- name: Set log-denied firewalld
+  ansible.builtin.shell:
+    cmd: |
+      cur=$(firewall-cmd --get-log-denied)
+      if [ "$cur" != "{{ firewall_log_denied }}" ]; then
+        firewall-cmd --set-log-denied={{ firewall_log_denied }} && echo "changed: $cur -> {{ firewall_log_denied }}"
+      else
+        echo "unchanged: $cur"
+      fi
+  register: fw_logd
+  changed_when: "'changed' in fw_logd.stdout"
+
+- name: Buktikan firewalld runtime = permanent (zona, port, source, SSH)
+  ansible.builtin.shell:
+    cmd: |
+      set -e
+      z=$(firewall-cmd --get-default-zone)
+      [ "$z" = "{{ firewall_default_zone }}" ] || { echo "default zone $z, harus {{ firewall_default_zone }}"; exit 1; }
+      echo "default zone : $z"
+      echo "log-denied   : $(firewall-cmd --get-log-denied)"
+      echo "ports        : $(firewall-cmd --zone="$z" --list-ports)"
+      echo "services     : $(firewall-cmd --zone="$z" --list-services)"
+      echo "rich rules   : $(firewall-cmd --zone="$z" --list-rich-rules | tr '\n' ';')"
+      echo "trusted src  : $(firewall-cmd --zone=trusted --list-sources)"
+      rt=$(firewall-cmd --zone=trusted --list-sources | tr ' ' '\n' | sort | xargs)
+      pm=$(firewall-cmd --permanent --zone=trusted --list-sources | tr ' ' '\n' | sort | xargs)
+      [ "$rt" = "$pm" ] || { echo "runtime != permanent untuk zona trusted"; exit 1; }
+      for c in {{ [pod_cidr, service_cidr, node_cidr] | join(' ') }}; do
+        echo " $rt " | grep -q " $c " || { echo "source $c tidak ada di zona trusted"; exit 1; }
+      done
+      firewall-cmd --zone="$z" --list-services | grep -qw ssh && { echo "ssh masih terbuka untuk semua IP"; exit 1; }
+      true
+  register: fw_proof
+  changed_when: false
+
+- name: Tampilkan status firewalld
+  ansible.builtin.debug:
+    msg: "{{ fw_proof.stdout_lines }}"
+
+# ── 5. auditd ─────────────────────────────────────────────────────
+# Ini mitigasi paling penting di seluruh role. CIS L2 menyetel
+# admin_space_left_action = halt. Pada node produksi, partisi audit
+# yang penuh akan MEMATIKAN node — bukan degradasi, tapi outage.
+- name: Ganti aksi auditd dari halt ke syslog
+  ansible.builtin.lineinfile:
+    path: /etc/audit/auditd.conf
+    regexp: "^\\s*{{ item.key }}\\s*="
+    line: "{{ item.key }} = {{ item.value }}"
+    state: present
+  loop:
+    - { key: "max_log_file_action",     value: "rotate" }
+    - { key: "num_logs",                value: "5" }
+    - { key: "space_left_action",       value: "syslog" }
+    - { key: "admin_space_left_action", value: "syslog" }
+    - { key: "disk_full_action",        value: "syslog" }
+    - { key: "disk_error_action",       value: "syslog" }
+  loop_control:
+    label: "{{ item.key }} = {{ item.value }}"
+  notify: restart auditd
+
+# ── 6. AIDE ───────────────────────────────────────────────────────
+- name: Kecualikan direktori runtime container dari AIDE
+  ansible.builtin.blockinfile:
+    path: /etc/aide.conf
+    marker: "# {mark} KUBERNETES RUNTIME EXCLUSIONS (ansible)"
+    block: |
+      {% for p in aide_exclusions %}
+      !{{ p }}
+      {% endfor %}
+    create: false
+  register: aide_cfg
+  failed_when: false
+
+- name: Inisialisasi ulang database AIDE setelah exclusion berubah
+  ansible.builtin.shell:
+    cmd: |
+      aide --init
+      mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
+  when: aide_cfg is changed
+  changed_when: true
+
+# ── 7. Guard cloud-init ───────────────────────────────────────────
+# Tanpa ini node tidak akan pernah menerima bootstrap kubeadm.
+- name: Pastikan cloud-init selamat dari baseline
+  ansible.builtin.dnf:
+    name: [cloud-init, cloud-utils-growpart]
+    state: present
+
+- name: Aktifkan seluruh unit cloud-init
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+  loop:
+    - cloud-init-local
+    - cloud-init
+    - cloud-config
+    - cloud-final
+
+- name: Kunci setelan SSH hasil hardening agar tidak ditimpa cloud-init
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud.cfg.d/99-nkp-hardening.cfg
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # {{ managed_header }}
+      datasource_list: [ NoCloud, ConfigDrive, None ]
+      ssh_pwauth: false
+      disable_root: true
+      ssh_deletekeys: true
+
+# ── 8. systemd limits ─────────────────────────────────────────────
+# limits.conf hasil CIS tidak berlaku untuk service systemd,
+# jadi batas kubelet/containerd diatur terpisah di sini.
+- name: Pastikan direktori drop-in systemd ada
+  ansible.builtin.file:
+    path: /etc/systemd/system.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Naikkan limit default systemd untuk node padat pod
+  ansible.builtin.copy:
+    dest: /etc/systemd/system.conf.d/10-kubernetes-limits.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # {{ managed_header }}
+      [Manager]
+      DefaultLimitNOFILE=1048576
+      DefaultLimitNPROC=1048576
+      DefaultTasksMax=infinity
+
+# ── 9. SELinux ────────────────────────────────────────────────────
+- name: Pastikan SELinux enforcing dan policy container terpasang
+  ansible.builtin.dnf:
+    name: container-selinux
+    state: present
+
+- name: Set SELinux enforcing
+  ansible.posix.selinux:
+    policy: targeted
+    state: enforcing
+
+# ── 10. Swap ──────────────────────────────────────────────────────
+- name: Matikan swap (prasyarat kubelet)
+  ansible.builtin.shell:
+    cmd: |
+      swapoff -a
+      sed -i.bak -E '/\sswap\s/ s/^/#/' /etc/fstab
+      systemctl mask swap.target 2>/dev/null || true
+  changed_when: false

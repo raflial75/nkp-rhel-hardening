@@ -1,0 +1,48 @@
+---
+# Port yang harus terbuka. Referensi: kubernetes.io/docs/reference/ports-and-protocols
+k8s_ports_common:
+  - { port: "10250", proto: tcp, desc: "kubelet API" }
+  - { port: "10256", proto: tcp, desc: "kube-proxy health" }
+
+k8s_ports_controlplane:
+  - { port: "6443",      proto: tcp, desc: "kube-apiserver (+ VIP kube-vip)" }
+  - { port: "2379-2380", proto: tcp, desc: "etcd client + peer" }
+  - { port: "10257",     proto: tcp, desc: "kube-controller-manager" }
+  - { port: "10259",     proto: tcp, desc: "kube-scheduler" }
+
+k8s_ports_worker:
+  - { port: "30000-32767", proto: tcp, desc: "NodePort range" }
+
+k8s_ports_cni:
+  calico:
+    - { port: "179",   proto: tcp, desc: "BGP" }
+    - { port: "4789",  proto: udp, desc: "VXLAN" }
+    - { port: "5473",  proto: tcp, desc: "Typha" }
+    - { port: "51820", proto: udp, desc: "WireGuard IPv4" }
+  cilium:
+    - { port: "8472", proto: udp, desc: "VXLAN" }
+    - { port: "4240", proto: tcp, desc: "health check" }
+    - { port: "4244", proto: tcp, desc: "Hubble server" }
+
+# Modul kernel yang wajib ada saat boot
+k8s_kernel_modules:
+  - overlay
+  - br_netfilter
+
+k8s_kernel_modules_ipvs:
+  - ip_vs
+  - ip_vs_rr
+  - ip_vs_wrr
+  - ip_vs_sh
+  - nf_conntrack
+
+# Path yang dikecualikan dari AIDE — tanpa ini scan harian
+# memindai ratusan ribu file layer container dan menghabiskan I/O node.
+aide_exclusions:
+  - /var/lib/containerd
+  - /var/lib/kubelet
+  - /var/lib/etcd
+  - /var/lib/cni
+  - /run/containerd
+  - /var/log/pods
+  - /var/log/containers

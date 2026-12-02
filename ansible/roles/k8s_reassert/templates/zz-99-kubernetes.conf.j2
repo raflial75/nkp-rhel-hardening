@@ -1,0 +1,49 @@
+# {{ ansible_managed }}
+#
+# PENAMAAN FILE INI DISENGAJA.
+# systemd-sysctl membaca /etc/sysctl.d/ secara leksikografis dan
+# nilai TERAKHIR yang menang. Baseline CIS menulis ke 99-*.conf,
+# jadi file ini harus tersortir sesudahnya — karena itu prefix "zz-".
+# Jangan ganti namanya tanpa mengecek urutan:
+#   systemd-analyze cat-config sysctl.d | grep ip_forward
+
+# ── Routing: prasyarat mutlak CNI ────────────────────────────────
+net.ipv4.ip_forward = 1
+{% if enable_ipv6 %}
+net.ipv6.conf.all.forwarding = 1
+{% endif %}
+{% if disable_ipv6 | bool %}
+
+# ── Requirement 8d: IPv6 dimatikan lewat sysctl ─────────────────
+# Sengaja BUKAN ipv6.disable=1 di GRUB: parameter kernel itu
+# menghapus stack IPv6 sehingga komponen yang bind ke [::] gagal start.
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+{% endif %}
+
+# ── Bridge netfilter: prasyarat kube-proxy & NetworkPolicy ───────
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+
+# ── inotify: default RHEL terlalu kecil untuk node padat pod.
+# Gejala bila kurang: kubelet gagal watch configmap/secret,
+# pod stuck ContainerCreating tanpa pesan error yang jelas.
+fs.inotify.max_user_instances = 8192
+fs.inotify.max_user_watches   = 524288
+
+# ── conntrack: NodePort + Service traffic ────────────────────────
+net.netfilter.nf_conntrack_max = 1048576
+
+# ── Perilaku kernel saat node bermasalah ─────────────────────────
+# Reboot 10 detik setelah panic, supaya node cepat kembali ke pool.
+kernel.panic         = 10
+kernel.panic_on_oops = 1
+vm.panic_on_oom      = 0
+vm.overcommit_memory = 1
+
+# ── File descriptor ──────────────────────────────────────────────
+fs.file-max = 1048576
+
+# ── Port ephemeral. Batas bawah dinaikkan agar tidak bertabrakan
+# dengan NodePort range (30000-32767).
+net.ipv4.ip_local_port_range = 32768 60999

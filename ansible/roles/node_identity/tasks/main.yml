@@ -1,0 +1,53 @@
+---
+# ══════════════════════════════════════════════════════════════════
+#  Identitas node: machine-id per VM (lihat templates/nkp-machine-id-guard.sh.j2)
+#  Tanpa ini machine-id VM KIB/build terbawa ke semua node → CSI salah VM.
+# ══════════════════════════════════════════════════════════════════
+- name: Script penjaga machine-id
+  ansible.builtin.template:
+    src: nkp-machine-id-guard.sh.j2
+    dest: /usr/local/sbin/nkp-machine-id-guard
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Unit systemd penjaga machine-id (sebelum cloud-init, containerd, kubelet)
+  ansible.builtin.template:
+    src: nkp-machine-id-guard.service.j2
+    dest: /etc/systemd/system/nkp-machine-id-guard.service
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Aktifkan penjaga machine-id
+  ansible.builtin.systemd:
+    name: nkp-machine-id-guard.service
+    enabled: true
+    daemon_reload: true
+
+- name: Ordering unit valid (tanpa cycle)
+  ansible.builtin.command: systemd-analyze verify /etc/systemd/system/nkp-machine-id-guard.service
+  register: guard_verify
+  changed_when: false
+  # rc bisa != 0 karena peringatan unit lain di sistem; yang menggagalkan hanya ordering cycle
+  failed_when: "'ordering cycle' in (guard_verify.stderr | lower)"
+
+- name: Jalankan sekali di VM build (machine-id VM KIB → UUID VM build)
+  ansible.builtin.command: /usr/local/sbin/nkp-machine-id-guard
+  changed_when: false
+
+- name: Bukti machine-id = UUID VM build
+  ansible.builtin.shell: |
+    set -o pipefail
+    pu=$(tr -d '-' </sys/class/dmi/id/product_uuid | tr 'A-F' 'a-f')
+    cur=$(cat /etc/machine-id)
+    echo "machine-id=$cur product_uuid=$pu"
+    [ "$cur" = "$pu" ]
+  args:
+    executable: /bin/bash
+  register: mid_proof
+  changed_when: false
+
+- name: Ringkasan identitas
+  ansible.builtin.debug:
+    msg: "{{ mid_proof.stdout }}"

@@ -1,0 +1,116 @@
+---
+# ══════════════════════════════════════════════════════════════════
+#  Menyiapkan sumber paket di VM build. Dipanggil di awal tailoring,
+#  list-rules, dan preflight (setelah reboot quota — mount DVD tidak
+#  bertahan melewati reboot). Idempoten, aman dipanggil berulang.
+# ══════════════════════════════════════════════════════════════════
+
+# ── 1. Repo dari DVD RHEL (opsional) ──────────────────────────────
+- name: Siapkan repo lokal dari DVD RHEL
+  when: use_dvd_repo | bool
+  block:
+    - name: Pastikan device DVD ada
+      ansible.builtin.stat:
+        path: "{{ dvd_device }}"
+      register: dvd_dev
+      failed_when: not dvd_dev.stat.exists
+
+    # Satu task: kalau sudah ter-mount (run ulang tanpa reboot), jangan
+    # sentuh direktorinya — isinya sudah root ISO yang read-only.
+    - name: Mount DVD (idempoten, tanpa menyentuh fstab)
+      ansible.builtin.shell:
+        cmd: |
+          if mountpoint -q {{ dvd_mountpoint }}; then
+            echo already-mounted
+          else
+            mkdir -p {{ dvd_mountpoint }}
+            mount -o ro {{ dvd_device }} {{ dvd_mountpoint }}
+            echo mounted
+          fi
+      register: dvd_mount
+      changed_when: "'mounted' == dvd_mount.stdout"
+
+    - name: Pastikan isinya DVD instalasi RHEL, bukan ISO lain
+      ansible.builtin.stat:
+        path: "{{ dvd_mountpoint }}/AppStream/repodata/repomd.xml"
+      register: dvd_ok
+      failed_when: not dvd_ok.stat.exists
+
+    - name: Tulis definisi repo DVD
+      ansible.builtin.copy:
+        dest: /etc/yum.repos.d/nkp-build-dvd.repo
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # dibuat oleh role build_repo; dihapus saat generalize
+          [nkp-build-dvd-baseos]
+          name=RHEL DVD BaseOS
+          baseurl=file://{{ dvd_mountpoint }}/BaseOS
+          enabled=1
+          gpgcheck=1
+          gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release
+
+          [nkp-build-dvd-appstream]
+          name=RHEL DVD AppStream
+          baseurl=file://{{ dvd_mountpoint }}/AppStream
+          enabled=1
+          gpgcheck=1
+          gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release
+
+# ── 2. Matikan repo yang tidak bisa diakses ───────────────────────
+# Satu repo mati membuat SEMUA perintah dnf gagal — termasuk task di
+# playbook SSG yang tidak bisa kita beri --disablerepo. Contoh nyata:
+# repo "offline" sisa KIB yang dulu disajikan dari host build.
+- name: Daftar repo aktif
+  ansible.builtin.shell:
+    cmd: dnf -q repolist --enabled | awk 'NR>1 {print $1}'
+  register: enabled_repos
+  changed_when: false
+
+- name: Uji setiap repo satu per satu
+  ansible.builtin.command:
+    argv: [dnf, -q, --disablerepo=*, "--enablerepo={{ item }}", makecache]
+  loop: "{{ enabled_repos.stdout_lines }}"
+  register: repo_tests
+  changed_when: false
+  failed_when: false
+
+- name: Kumpulkan repo yang mati
+  ansible.builtin.set_fact:
+    dead_repos: "{{ repo_tests.results | selectattr('rc', 'ne', 0) | map(attribute='item') | list }}"
+
+- name: Nonaktifkan repo yang mati
+  ansible.builtin.shell:
+    cmd: |
+      f=$(grep -l "^\[{{ item }}\]" /etc/yum.repos.d/*.repo | head -1)
+      [ -n "$f" ] || exit 1
+      sed -i '/^\[{{ item }}\]/,/^\[/{s/^enabled\s*=.*/enabled=0/}' "$f"
+      grep -A20 "^\[{{ item }}\]" "$f" | grep -q '^enabled=0' || \
+        sed -i "/^\[{{ item }}\]/a enabled=0" "$f"
+      echo "$f"
+  loop: "{{ dead_repos }}"
+  register: disabled_repos
+  changed_when: true
+
+- name: Laporkan repo yang dinonaktifkan
+  ansible.builtin.debug:
+    msg: "Repo mati dinonaktifkan: {{ dead_repos }}"
+  when: dead_repos | length > 0
+
+# ── 3. Yang penting bukan ada repo, tapi paketnya tersedia ────────
+- name: Pastikan paket yang dibutuhkan hardening tersedia
+  ansible.builtin.command:
+    argv: [dnf, -q, list, scap-security-guide, openscap-scanner, aide, audit, nftables]
+  register: pkg_check
+  changed_when: false
+  failed_when: false
+
+- name: Hentikan bila paket tidak tersedia
+  ansible.builtin.fail:
+    msg:
+      - "Paket untuk hardening tidak ditemukan di repo mana pun."
+      - "Attach DVD ISO RHEL (bukan boot.iso) ke VM build sebagai CD-ROM,"
+      - "set use_dvd_repo: true dan dvd_device di group_vars/all.yml."
+      - "{{ pkg_check.stderr_lines }}"
+  when: pkg_check.rc != 0

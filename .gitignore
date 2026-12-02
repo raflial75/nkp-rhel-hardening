@@ -1,0 +1,10 @@
+config/lab.env
+work/*
+!work/.gitkeep
+ansible/secrets.yml
+ansible/generated/*.yml
+ansible/generated/*.xml
+ansible/reports/
+ansible/inventory/hosts.yml
+ansible/group_vars/all/10-lab.yml
+*.log

@@ -1,0 +1,203 @@
+---
+# ══════════════════════════════════════════════════════════════════
+#  DESTRUKTIF. Hanya untuk VM build, tidak pernah untuk node cluster.
+#
+#  URUTAN PENTING: semua yang butuh sshd (validasi sshd_config) harus
+#  selesai SEBELUM host key dihapus. Setelah host key dihapus, koneksi
+#  SSH baru ditolak — task sisanya berjalan di atas koneksi Ansible
+#  yang sudah terbuka (ControlPersist).
+# ══════════════════════════════════════════════════════════════════
+
+# ── 0. Pagar pengaman ─────────────────────────────────────────────
+- name: Hanya host anggota image_build
+  ansible.builtin.assert:
+    that: ["'image_build' in group_names"]
+    fail_msg: "Host ini bukan VM build — dibatalkan."
+
+- name: Pastikan ini bukan node cluster aktif
+  ansible.builtin.command: systemctl is-active kubelet
+  register: kubelet_state
+  changed_when: false
+  failed_when: kubelet_state.stdout == 'active'
+
+- name: Pastikan laporan scan sudah ada
+  ansible.builtin.stat:
+    path: /root/compliance/report.html
+  register: report
+  failed_when: not report.stat.exists
+
+- name: Pastikan post_baseline sudah diterapkan (password GRUB + AllowUsers)
+  ansible.builtin.shell:
+    cmd: |
+      miss=""
+      ls /boot/efi/EFI/redhat/user.cfg /boot/grub2/user.cfg 2>/dev/null | grep -q . || miss="$miss grub-user.cfg"
+      grep -qE '^\s*AllowUsers\s' /etc/ssh/sshd_config || miss="$miss AllowUsers"
+      getent shadow root | cut -d: -f2 | grep -qE '^\$(6|y)\$' || miss="$miss root-password"
+      [ -z "$miss" ] && echo OK || { echo "BELUM:$miss"; exit 1; }
+  register: pb_check
+  changed_when: false
+  failed_when: pb_check.rc != 0
+
+# ── 1. Kontrol akses final (butuh sshd → sebelum host key dihapus) ─
+# ssh-keygen -A hanya membuat key yang HILANG; aman bila dijalankan
+# ulang setelah generalize yang gagal di tengah jalan. Key ini akan
+# dihapus lagi di langkah 4.
+- name: Pastikan host key ada untuk validasi sshd
+  ansible.builtin.command: ssh-keygen -A
+  changed_when: false
+
+- name: Tulis AllowUsers final (tanpa user build)
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^\s*AllowUsers\s'
+    line: "AllowUsers {{ node_ssh_users | join(' ') }}"
+    insertbefore: '^Match\s'
+    validate: /usr/sbin/sshd -t -f %s
+  # Tanpa reload: sshd yang berjalan tetap memakai konfigurasi lama,
+  # sehingga sesi build tidak terputus sebelum shutdown.
+
+# ── 2. Akun sisa build ────────────────────────────────────────────
+- name: Info akun sisa build yang akan dihapus
+  ansible.builtin.shell:
+    cmd: |
+      for u in {{ remove_extra_users | join(' ') }}; do
+        id "$u" >/dev/null 2>&1 || { echo "$u: tidak ada"; continue; }
+        echo "$u: $(id "$u")  home=$(getent passwd "$u" | cut -d: -f6)"
+      done
+  register: extra_users_info
+  changed_when: false
+  when: remove_extra_users | length > 0
+
+- name: Tampilkan akun sisa build
+  ansible.builtin.debug:
+    msg: "{{ extra_users_info.stdout_lines }}"
+  when: remove_extra_users | length > 0
+
+- name: Hapus akun sisa build (bukan user build yang sedang dipakai)
+  ansible.builtin.user:
+    name: "{{ item }}"
+    state: absent
+    remove: true
+    force: true
+  loop: "{{ remove_extra_users | difference([build_user]) }}"
+
+- name: Hapus entri sudoers akun sisa build
+  ansible.builtin.shell:
+    cmd: |
+      for u in {{ remove_extra_users | join(' ') }}; do
+        grep -l "^[^#]*\b$u\b" /etc/sudoers.d/* 2>/dev/null | xargs -r rm -f
+      done
+  changed_when: true
+  when: remove_extra_users | length > 0
+
+# ── 3. Artefak build ──────────────────────────────────────────────
+- name: Lepas repo DVD build
+  ansible.builtin.shell:
+    cmd: |
+      rm -f /etc/yum.repos.d/nkp-build-dvd.repo
+      mountpoint -q {{ dvd_mountpoint }} && umount {{ dvd_mountpoint }} || true
+      rmdir {{ dvd_mountpoint }} 2>/dev/null || true
+  changed_when: true
+
+- name: Hentikan layanan yang menulis state
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+  loop: [rsyslog]
+  failed_when: false
+
+- name: Reset cloud-init agar boot pertama node baru bersih
+  ansible.builtin.shell:
+    cmd: |
+      cloud-init clean --logs --seed
+      rm -rf /var/lib/cloud/*
+  changed_when: true
+
+# ── 3b. Relabel SELinux sekarang, bukan saat boot pertama node ────
+# Versi lama memakai /.autorelabel: setiap node baru melakukan relabel
+# penuh + reboot tambahan saat provisioning (lambat, dan CAPI melihat
+# node "hilang" sebentar). Relabel dikerjakan sekali di sini, SEBELUM
+# host key dihapus, supaya koneksi Ansible masih bisa dibuka ulang.
+- name: Relabel seluruh filesystem (fixfiles restore)
+  ansible.builtin.shell:
+    cmd: fixfiles -F restore > /root/fixfiles.log 2>&1
+  async: 3600
+  poll: 15
+  changed_when: true
+
+- name: Pastikan tidak ada relabel tertunda
+  ansible.builtin.file:
+    path: /.autorelabel
+    state: absent
+
+# ── 4. Identitas mesin (host key ikut dihapus) ────────────────────
+- name: Hapus identitas mesin
+  ansible.builtin.shell:
+    cmd: |
+      rm -f /etc/ssh/ssh_host_*
+      truncate -s 0 /etc/machine-id
+      rm -f /var/lib/dbus/machine-id
+      ln -sf /etc/machine-id /var/lib/dbus/machine-id
+      rm -f /etc/sysconfig/network-scripts/ifcfg-e* 2>/dev/null || true
+      rm -f /etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true
+      rm -f /etc/udev/rules.d/70-persistent-net.rules 2>/dev/null || true
+  changed_when: true
+
+- name: Bersihkan log, cache, dan artefak build
+  ansible.builtin.shell:
+    cmd: |
+      dnf clean all
+      rm -rf /var/cache/dnf/* /var/tmp/* /tmp/*
+      # dotdir tidak ikut glob "*": sisa Ansible KIB (remote_tmp=/var/tmp) dan build
+      rm -rf /var/tmp/.ansible* /tmp/.ansible*
+      # jejak sudo user build/KIB yang dihapus → file tanpa pemilik (CIS no_files_unowned_by_user)
+      rm -f /var/db/sudo/lectured/{{ ([build_user] + remove_extra_users) | join(' /var/db/sudo/lectured/') }}
+      find /var/log -type f -exec truncate -s 0 {} \;
+      rm -rf /root/prehardening
+      rm -f /root/cis-hardening.yml /root/cis-hardening.err {{ tailoring_file_remote }}
+      rm -f /root/.bash_history /root/fixfiles.log
+    # /root/compliance DIPERTAHANKAN sebagai bukti image lulus scan.
+  changed_when: true
+
+# ── 4b. Verifikasi identitas benar-benar bersih ───────────────────
+# machine-id VM KIB/build tidak boleh terbawa ke node (CSI akan attach ke VM salah).
+- name: Verifikasi image bebas identitas VM build/KIB
+  ansible.builtin.shell:
+    cmd: |
+      rc=0
+      [ ! -s /etc/machine-id ] || { echo "GAGAL: /etc/machine-id masih berisi $(cat /etc/machine-id)"; rc=1; }
+      [ -L /var/lib/dbus/machine-id ] || { echo "GAGAL: /var/lib/dbus/machine-id bukan symlink"; rc=1; }
+      ls /etc/ssh/ssh_host_* >/dev/null 2>&1 && { echo "GAGAL: host key SSH masih ada"; rc=1; }
+      [ -z "$(ls -A /var/lib/cloud 2>/dev/null)" ] || { echo "GAGAL: /var/lib/cloud belum kosong"; rc=1; }
+      systemctl is-enabled -q nkp-machine-id-guard.service || { echo "GAGAL: nkp-machine-id-guard tidak enabled"; rc=1; }
+      [ $rc = 0 ] && echo "OK: machine-id kosong, host key & cloud-init bersih, penjaga machine-id aktif"
+      exit $rc
+  register: ident_check
+  changed_when: false
+
+- name: Hasil verifikasi identitas
+  ansible.builtin.debug:
+    msg: "{{ ident_check.stdout_lines }}"
+
+# ── 5. Terakhir: hapus user build lalu matikan VM ─────────────────
+- name: Hapus user build lalu matikan VM
+  ansible.builtin.shell:
+    cmd: >-
+      sleep 5;
+      userdel -rf {{ build_user }};
+      rm -f /var/db/sudo/lectured/{{ build_user }};
+      rm -f /etc/sudoers.d/90-cloud-init-users;
+      : > /etc/machine-id;
+      sync;
+      /sbin/shutdown -h now
+  async: 120
+  poll: 0
+  changed_when: true
+
+- name: Langkah berikutnya
+  ansible.builtin.debug:
+    msg:
+      - "VM sedang dimatikan; user {{ build_user }} dihapus."
+      - "Setelah mati: Prism → Images → Add Image → sumber VM Disk → VM ini, disk scsi.0"
+      - "Nama image = IMAGE_B_NAME di config/lab.env, lalu: make image-b-check"
+      - "Arsipkan reports/<host>/report.html sebagai bukti kepatuhan."

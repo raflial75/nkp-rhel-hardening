@@ -1,0 +1,65 @@
+---
+# ══════════════════════════════════════════════════════════════════
+#  Rule CIS L2 yang di-UNSELECT untuk node Kubernetes.
+#  Setiap entri WAJIB punya pasangan di docs/exception-register.md.
+#
+#  Divalidasi terhadap datastream di VM target saat `make tailoring`:
+#   - ID yang tidak ada di datastream  → build GAGAL (salah ketik)
+#   - ID yang ada tapi di luar profil  → hanya dilaporkan (no-op)
+# ══════════════════════════════════════════════════════════════════
+cis_unselect_rules_base:
+  # ── Routing: fatal untuk CNI ─────────────────────────── (E-01)
+  - sysctl_net_ipv4_ip_forward
+  - sysctl_net_ipv6_conf_all_forwarding
+  # ── Mount /var: fatal untuk container runtime ───────── (E-02)
+  - mount_option_var_noexec
+  - mount_option_var_nosuid
+  # ── auditd: halt saat disk penuh = node mati ────────── (E-03)
+  - auditd_data_retention_admin_space_left_action
+  - auditd_data_retention_space_left_action
+  - auditd_data_retention_max_log_file_action
+  # ── Hanya relevan di RHEL 9 ──────────────────────────── (E-04)
+  - package_nfs-utils_removed
+
+# IPv6 hanya di-unselect bila TIDAK di-disable (requirement 8d).
+cis_unselect_rules_ipv6:
+  - sysctl_net_ipv6_conf_all_disable_ipv6
+  - sysctl_net_ipv6_conf_default_disable_ipv6
+
+cis_unselect_rules: >-
+  {{ cis_unselect_rules_base + ([] if disable_ipv6 | bool else cis_unselect_rules_ipv6) }}
+
+# ══════════════════════════════════════════════════════════════════
+#  v2 — Rule di LUAR profil CIS yang ditambahkan untuk requirement
+#  customer. ID yang tidak ada di datastream versi target hanya
+#  dilaporkan dan dilewati: role customer_req tetap menerapkan
+#  nilainya secara langsung.
+# ══════════════════════════════════════════════════════════════════
+cis_select_rules_base:
+  - accounts_passwords_pam_faillock_interval      # 3c
+  - accounts_password_pam_dcredit                 # 2b
+  - accounts_password_pam_ucredit
+  - accounts_password_pam_lcredit
+  - accounts_password_pam_ocredit
+  - file_permissions_var_log_audit                # 6e
+  - ensure_logrotate_activated                    # 9b
+  - service_chronyd_enabled                       # 1e
+  - disable_ctrlaltdel_reboot                     # 4c
+
+cis_select_rules: >-
+  {{ cis_select_rules_base + (cis_unselect_rules_ipv6 if disable_ipv6 | bool else []) }}
+
+# Variabel profil yang di-override agar scan OpenSCAP menilai dengan
+# nilai requirement customer (bukan nilai default CIS).
+cis_var_overrides: >-
+  {{ [
+    'var_accounts_maximum_age_login_defs=' ~ password_max_days,
+    'var_accounts_minimum_age_login_defs=' ~ password_min_days,
+    'var_password_pam_minlen=' ~ password_minlen,
+    'var_password_pam_remember=' ~ password_remember,
+    'var_accounts_passwords_pam_faillock_deny=' ~ faillock_deny,
+    'var_accounts_passwords_pam_faillock_unlock_time=' ~ faillock_unlock_time,
+    'var_accounts_passwords_pam_faillock_fail_interval=' ~ faillock_fail_interval,
+    'sshd_idle_timeout_value=' ~ ssh_client_alive_interval,
+    'var_sshd_set_keepalive=' ~ ssh_client_alive_count_max
+  ] + (['var_multiple_time_servers=' ~ (ntp_servers | join(','))] if ntp_servers | length > 0 else []) }}

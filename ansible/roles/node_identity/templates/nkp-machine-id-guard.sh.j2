@@ -1,0 +1,24 @@
+#!/bin/bash
+# {{ managed_header }}
+# Pastikan /etc/machine-id = UUID VM (product_uuid SMBIOS dari AHV).
+#
+# Kenapa: CSI Nutanix 3.x memakai machine-id host untuk mencari VM node di
+# Prism. Bila machine-id golden image (VM KIB/build) terbawa ke node, semua
+# node memakai UUID VM yang sama → CSI attach VG ke VM yang salah (disk tidak
+# pernah muncul di node) atau crash VM_NOT_FOUND di PC lain.
+# systemd sendiri mengisi machine-id dari product_uuid di KVM bila file kosong;
+# script ini menjaga kasus file TIDAK kosong tapi milik VM lain.
+set -u
+pu=$(tr -d '-' </sys/class/dmi/id/product_uuid 2>/dev/null | tr 'A-F' 'a-f' | tr -d '[:space:]')
+[[ "$pu" =~ ^[0-9a-f]{32}$ ]] || exit 0
+[ "$pu" = "00000000000000000000000000000000" ] && exit 0
+cur=$(tr -d '[:space:]' </etc/machine-id 2>/dev/null)
+[ "$cur" = "$pu" ] && exit 0
+printf '%s\n' "$pu" > /etc/machine-id
+chmod 0444 /etc/machine-id
+restorecon /etc/machine-id 2>/dev/null || true
+[ -L /var/lib/dbus/machine-id ] || ln -sf /etc/machine-id /var/lib/dbus/machine-id
+logger -t nkp-machine-id-guard "machine-id ${cur:-<kosong>} diganti ${pu} (UUID VM ini)"
+# journald membaca machine-id saat start; mulai ulang agar jurnal masuk ke direktori yang benar
+systemctl restart systemd-journald 2>/dev/null || true
+exit 0
